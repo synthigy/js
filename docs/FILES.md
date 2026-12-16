@@ -177,8 +177,7 @@ The TypeScript types describe the snake_case shape.
   `application/x-www-form-urlencoded`: such a body is parsed as a form and
   never stored (`UNSUPPORTED_MEDIA_TYPE`).
 - **Size**: no limit on the Enso and Jetty servers; on http-kit one request
-  carries up to `SYNTHIGY_HTTPKIT_MAX_BODY` (25 MB by default), refused with a
-  plain 413.
+  carries up to 25 MB, refused with a plain 413.
 - **Versions**: the last 100 are kept; older ones are `VERSION_EXPIRED`.
   Deleted files keep their bytes for 30 days on the server.
 

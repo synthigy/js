@@ -3,6 +3,101 @@
 All notable changes to `@synthigy/sdk`. Follows [semver](https://semver.org).
 Pre-1.0: breaking changes can land on minor bumps.
 
+## 0.7.0
+
+### Added
+- `history.since({ seq })`: rows after a `seq`. Page history by passing the last row's `seq` (0 to start); the engine ends each
+  page on a whole change, so no row is skipped or repeated. Needs an engine with `seq` on `since`.
+
+### Breaking
+- **Acting is session-only: `actingAs` is now `actingSession`, and its value is a session id.** The user is the
+  session's, so no user id is passed. `/data` sends `acting_sid`, `/files` sends `X-Acting-Session`, and a watch
+  can carry `actingSession` in its interest (the engine checks the session and that it may read the records when
+  the watch subscribes; events then carry no row values, so re-read them with the same `actingSession`).
+  `NOT_TRUSTED` is gone, and the client setting `trusted` no longer exists: any confidential client may act.
+  New error codes, category `auth`: `SESSION_NOT_FOUND`, `SESSION_INACTIVE`, `SESSION_CLIENT_MISMATCH`,
+  `RECORD_NOT_READABLE`, `USER_TOKEN_FORBIDDEN`, `TARGET_FORBIDDEN`.
+- **`whoami().client.trusted` is now `client.may_act`.**
+- **No `createSession`.** A session comes from the login (`login.complete()` returns `user.sid`); seeding one needs a
+  SUPERUSER client, which belongs in a test or example harness, not the SDK.
+- **`files.folders.share` with a user or group that does not exist is refused** with `UNKNOWN_GRANTEE`
+  (category `validation`); before, the engine created an empty user for an unknown id.
+- **A watch interest with an unknown key throws `INVALID_INTEREST`**, naming the key. Before, `{ operations: [...] }`
+  was dropped silently and the watch saw every operation.
+- **A failed connection or a timeout is a `SynthigyError` with code `NETWORK_ERROR`** (category `network`, the original
+  error in `cause`). Before, `fetch` rejections reached the caller raw (`TypeError: fetch failed`, a timeout
+  `DOMException`). Only a failure before the request left (refused connection, DNS, connect timeout) is `retryable`; a reset or a
+  timeout is not, since the write may have run. The
+  caller's own abort is still an `AbortError`.
+- **`HistoryEvent` typings follow the wire:** `record-xid`, `attribute-xid`, `entity-xid`, `actor`, `request`,
+  `scope`, `seq`, `track`, `via-client`, `tenant-xid`, and for relations `relation-xid`, `from-xid`, `to-xid`. The
+  camelCase names were never sent.
+- **Watch entity names are posted and echoed in the engine's form** (lowercase, separators as `_`): a watch on
+  `'Movie'` sees `entity/touched` with `entity: 'movie'`. Two spellings of one entity no longer starve each other.
+  Relation names likewise: `'Movie -> Actors'` is posted and echoed as `'movie.actors'`.
+- **`watchQuery`, `watchQuery.xsql` and `watchSqlTemplate` opts declare only `signal`** (plus their own keys).
+  `backpressure`, `bufferSize` and `backfill` were accepted and ignored there: a live query re-reads on every change.
+- **`backpressure: 'sliding'` is removed.** `watch` accepts `'coalesce'` (default) or `'lossless'`; any other
+  value throws a `TypeError`.
+
+### Added
+- **`watchQuery` takes `entityOps`** (default `['insert']`). `['insert', 'update']` also catches a row that an update
+  brings into the filter; every update on the entity then re-runs the query.
+- **Ops as data + keyed `exec`.** Every generated method has a sibling builder on `NS.op` (`Movie.op.list(p)`,
+  `Dashboard.op.stats()`, and the schema writes `Movie.op.stack(data)` / `.sync` / `.delete`) returning a `TypedOp`
+  (`typedOp(wireOp, unwrap)`); the method now runs it through `client.execOp`. `exec({ alias: op })` takes a map,
+  sends ONE request in key order (the engine runs writes in list order) and returns `{ alias: result }`; a failed op
+  is a `SynthigyError` value in its slot, `{ throwOnError: true }` throws the first. The array form is unchanged.
+  `@batch` is now redundant.
+- **`login.complete()` returns `user.sid`**, the login session's id, read from the access token.
+- **An acting watch may hold no records.** `actingSession` alone is a valid interest, so `watchQuery` under a session opens over an empty result, and one that loses every record stays open, quiet until `refresh()` or a reconnect.
+
+### Fixed
+- A backfill watch that reconnects again while a replay is still running now replays that second gap too: events from the new connection wait for its `connection/resumed`, and the second replay starts at the last event before the second drop. Before, a live event arriving just ahead of the second `connection/resumed` moved the replay start past the gap.
+- **`connection/resumed` comes after the subscription is posted again.** It used to come first, so a write made the
+  moment the consumer saw it could be lost. Live events that arrive in between are held and follow the sentinel.
+- **A backfill replay carries the provenance and the latest value.** Replayed events read `actor`, `request` and
+  `scope` from the wire keys (they were always empty), and several writes to one attribute in the gap replay as the
+  last one, not the first.
+- **Coalescing keeps a record's lifecycle.** An insert followed by updates stays an insert, with the merged `after`;
+  an insert after a delete of the same xid is no longer dropped, so a re-created record no longer looks deleted.
+- **`schema/changed` fires.** `listen()` gives a frame without a `type` its SSE event name, so the engine's
+  `runtime-model` notices reach the watch layer; one deploy or destroy is announced once. `watchSchema()` now opens
+  the stream and subscribes to model notices (it never did).
+- **Parallel first calls share one token request**, per audience, for client credentials and under a supervising
+  parent.
+- **A row that enters a live query's window is read once more** after the engine holds its subscription, so a write
+  made right after it appeared is not missed.
+- **An entity or relation the engine refuses rejects only the watch that names it.** That watch gets
+  `subscription/rejected` and closes (a live query ends with it, `closed` true); the other watches keep running. Before,
+  one bad name refused the whole subscription for every watch on the client. Needs an engine that names the entity in
+  subscription errors.
+- **The entity track sends its `operations`**; the default live query is woken by inserts only, on the wire too.
+- **A deploy that was in progress when the stream dropped is announced on reconnect**, and later deploys are
+  announced again (a lost `idle` notice silenced them).
+- **A reconnect no longer waits behind a POST stuck on the dropped stream**, and only watches that were open before
+  the reconnect hear `connection/resumed`.
+- **A closed live query never reads again.** Its pending refresh after a window grew is dropped.
+- **`QueryWatch` and `SqlTemplateWatch` have `closed`.**
+- **Docs:** the `watchQuery` example in WATCH.md uses `watchQuery.xsql`, the WIRE-FORMAT slice example names its
+  member with `args` (and warns that a member without args detaches them all), the default key format is snake_case,
+  and the `query()` get example names its entity.
+- **`session/ended` is no longer lost during a backfill replay.** A session end that came in while a `{ backfill: true }` replay was running was held, then discarded when the end closed the watch, so the stream finished with no `session/ended` (sid and code). It is now delivered at once and is always the last event; a `connection/resumed` from the replay no longer follows it.
+- **`WatchSentinel` types `session/ended` and `records/unreadable`.** The watch has emitted both since acting went session-only; `index.d.ts` did not list them, so a `switch` over `ev.type` could not name them.
+- **The default `coalesce` buffer is bounded.** A consumer that stops reading now leaves at most `bufferSize` live events queued (default 100) and the oldest goes; before, only `sliding` (removed in this release) and `lossless` were bounded, so the default grew without limit. Replayed history (`fromBackfill`) and sentinels are never dropped and do not count against the size.
+- **A paused `lossless` buffer keeps sentinels and replayed history.** Past `bufferSize` it dropped every event, so `schema/changed`, `connection/resumed`, `subscription/rejected`, `session/ended` and `fromBackfill` events were lost; they now always queue and do not count against the size.
+- **A `subscription/rejected` that arrives while a watch waits for `connection/resumed` is delivered.** A refusal that closed the watch, or a stream that failed for good, left it held for a resumed sentinel that never came (and the watch held every later event).
+- **A watch opened between a drop and the reconnect no longer hears `connection/resumed`**; only watches open when the stream dropped do.
+- **`refresh()` on a closed live query does not read.**
+
+## 0.5.2
+
+### Fixed
+- **Live data backfill on a client clock behind the engine's.** `watch` with a backfill asked for the engine's
+  history up to the client's own time, so changes the engine stamped later than that were missed. It now asks up
+  to an hour ahead and drops live events the backfill already delivered, so none is lost or delivered twice.
+- **Codegen in a symlinked folder** writes a working import path to the SDK.
+
 ## 0.5.1
 
 ### Added

@@ -345,7 +345,7 @@ describe('files links', () => {
   })
 })
 
-describe('files: actingAs', () => {
+describe('files: actingSession', () => {
   const any = () => respond(200, { ...info, files: [], folders: [], versions: [], links: [], url: 'u' })
   const each = (c, o) => [
     () => c.files.put('/a/b.txt', 'x', o),
@@ -368,11 +368,11 @@ describe('files: actingAs', () => {
     () => c.files.unlink(F, o),
     () => c.files.serve(X, { headers: {} }, o),
   ]
-  const header = (h) => h?.['X-Acting-As'] ?? h?.['x-acting-as']
+  const header = (h) => h?.['X-Acting-Session'] ?? h?.['x-acting-session']
 
-  it('every files call, and the path lookup before it, sends X-Acting-As', async () => {
+  it('every files call, and the path lookup before it, sends X-Acting-Session', async () => {
     const c = client()
-    for (const call of each(c, { actingAs: F })) {
+    for (const call of each(c, { actingSession: F })) {
       calls.length = 0
       responses = Array.from({ length: 4 }, any)
       await call()
@@ -381,7 +381,7 @@ describe('files: actingAs', () => {
     }
   })
 
-  it('without actingAs no header goes out', async () => {
+  it('without actingSession no header goes out', async () => {
     const c = client()
     for (const call of each(c, {})) {
       calls.length = 0

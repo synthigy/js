@@ -68,7 +68,8 @@ export interface Args {
 export type KeyFormat = 'kebab' | 'snake' | 'camel'
 
 export interface ExecOpts {
-  actingAs?: string
+  /** Session id (`sid`) the call acts through; the user is the session's. */
+  actingSession?: string
   keyFormat?: KeyFormat
 }
 
@@ -153,21 +154,31 @@ export interface SubscriptionInfo {
 // History — temporal query surface
 // ============================================================================
 
+/** One `/history` row, keyed as the engine sends it. Entity rows carry one attribute each; relation rows carry the link. */
 export interface HistoryEvent {
   ts: string
-  recordXid?: string
-  entityXid?: string
-  attributeXid?: string
+  /** Monotonic position of the write; rows of one write share it. */
+  seq: number
+  txid: string
+  track: 'entity' | 'relation'
+  op: 'insert' | 'update' | 'delete' | 'link' | 'unlink'
+  /** User xid that made the write. */
+  actor: string | null
+  /** X-Request-Id of the write. */
+  request: string | null
+  scope: string | null
+  'via-client': string | null
+  'tenant-xid': string | null
+  // Entity track
+  'record-xid'?: string
+  'entity-xid'?: string
+  /** `'__delete__'` on a delete row. */
+  'attribute-xid'?: string
   value?: unknown
-  op?: 'insert' | 'update' | 'delete' | 'link' | 'unlink' | string
-  actorXid?: string
-  requestId?: string
-  scopeXid?: string
-  txid?: number | string
-  // Relation events
-  relationXid?: string
-  fromXid?: string
-  toXid?: string
+  // Relation track
+  'relation-xid'?: string
+  'from-xid'?: string
+  'to-xid'?: string
 }
 
 export interface HistoryEventsOpts {
@@ -194,6 +205,8 @@ export interface HistoryTimelineOpts {
 
 export interface HistorySinceOpts {
   cursor?: string
+  /** Rows after this seq; pass the last row's seq for the next page (0 to start). Pages end on whole changes. */
+  seq?: number
   tenant?: string
   limit?: number
   track?: 'entity' | 'relation'
@@ -263,8 +276,8 @@ export interface FolderInfo {
 
 /** Per-call options every `files` method takes. */
 export interface FileActingOpts {
-  /** Run the call as this user (`X-Acting-As`); a trusted confidential client only. */
-  actingAs?: string
+  /** Run the call as the user of this session id (`X-Acting-Session`); a confidential client only. */
+  actingSession?: string
 }
 
 export interface FileLinkOpts extends FileActingOpts {
@@ -487,9 +500,11 @@ export interface Schema {
  *     }
  *   }
  *
- * Auth / impersonation:
- *   UNAUTHORIZED, CLIENT_NOT_FOUND, CLIENT_INACTIVE,
- *   PUBLIC_CLIENT_FORBIDDEN, NOT_TRUSTED, USER_NOT_FOUND, FORBIDDEN
+ * Auth / acting:
+ *   UNAUTHORIZED, CLIENT_REQUIRED, CLIENT_NOT_FOUND, CLIENT_INACTIVE,
+ *   PUBLIC_CLIENT_FORBIDDEN, USER_TOKEN_FORBIDDEN, SESSION_NOT_FOUND,
+ *   SESSION_INACTIVE, SESSION_CLIENT_MISMATCH, RECORD_NOT_READABLE,
+ *   TARGET_FORBIDDEN, USER_NOT_FOUND, FORBIDDEN
  *
  * Token mint refused (client credentials):
  *   INVALID_CLIENT, INVALID_SCOPE, INVALID_AUDIENCE
@@ -526,7 +541,8 @@ export interface Schema {
  */
 export type SynthigyErrorCode =
   | 'UNAUTHORIZED' | 'CLIENT_NOT_FOUND' | 'CLIENT_INACTIVE'
-  | 'PUBLIC_CLIENT_FORBIDDEN' | 'NOT_TRUSTED' | 'USER_NOT_FOUND'
+  | 'PUBLIC_CLIENT_FORBIDDEN' | 'USER_NOT_FOUND' | 'USER_TOKEN_FORBIDDEN'
+  | 'SESSION_NOT_FOUND' | 'SESSION_INACTIVE' | 'SESSION_CLIENT_MISMATCH' | 'RECORD_NOT_READABLE' | 'TARGET_FORBIDDEN'
   | 'FORBIDDEN' | 'NO_TOKEN'
   | 'INVALID_CLIENT' | 'INVALID_SCOPE' | 'INVALID_AUDIENCE'
   | 'ENTITY_FORBIDDEN' | 'RELATION_FORBIDDEN' | 'ATTRIBUTE_FORBIDDEN'
@@ -542,7 +558,7 @@ export type SynthigyErrorCode =
   | 'CHECK_VIOLATION' | 'TYPE_CAST_FAILURE' | 'TIMEOUT'
   | 'SERVER_BUSY'
   | 'HTTP_ERROR' | 'OPERATION_ERROR' | 'INTERNAL_ERROR'
-  | 'FILE_NOT_FOUND' | 'FOLDER_NOT_FOUND' | 'FILE_NAME_TAKEN' | 'FILE_CHANGED'
+  | 'FILE_NOT_FOUND' | 'FOLDER_NOT_FOUND' | 'FILE_NAME_TAKEN' | 'FILE_CHANGED' | 'UNKNOWN_GRANTEE'
   | 'FILE_NOT_READY' | 'FILE_TOO_LARGE' | 'ZIP_TOO_LARGE' | 'NAME_REQUIRED' | 'UNSUPPORTED_MEDIA_TYPE'
   | 'RANGE_NOT_SATISFIABLE' | 'FILES_UNAVAILABLE' | 'AUDIT_UNAVAILABLE' | 'FILES_MIGRATING'
   | 'FOLDER_NOT_EMPTY' | 'FOLDER_NAME_TAKEN' | 'FOLDER_CYCLE' | 'INVALID_NAME' | 'INVALID_ACCESS'
@@ -568,8 +584,8 @@ export interface WhoAmI {
   superuser: boolean
   roles: string[]
   groups: string[]
-  /** `trusted`: this client may act as users (confidential, active, flagged trusted). */
-  client: { id: string; trusted: boolean } | null
+  /** `may_act`: this client may act through sessions (confidential and active). */
+  client: { id: string; may_act: boolean } | null
 }
 
 export type SynthigyErrorCategory =
@@ -793,7 +809,7 @@ export interface LoginTokens {
 
 export interface LoginResult {
   /** Straight out of the id_token — no /data round-trip. */
-  user: { xid: string | null; name: string | null; scopes: string[] }
+  user: { xid: string | null; name: string | null; /** The login session's id, from the access token; pass it as `actingSession`. */ sid: string | null; scopes: string[] }
   tokens: LoginTokens
   returnTo: string
 }
@@ -822,6 +838,19 @@ export class SynthigyClient {
 
   /** Execute raw operations against /data. */
   exec(operations: Operation[], opts?: ExecOpts): Promise<OperationResult[]>
+
+  /**
+   * Keyed exec: `{ alias: opBuilder }` → `{ alias: result }` in one request.
+   * Key order is the write order; a failed op is a SynthigyError value in its
+   * slot unless `throwOnError` is set.
+   */
+  exec<M extends Record<string, TypedOp<unknown> | Operation>>(
+    operations: M,
+    opts?: ExecOpts & { throwOnError?: boolean },
+  ): Promise<{ [K in keyof M]: M[K] extends TypedOp<infer T> ? (T | SynthigyError) : OperationResult }>
+
+  /** Run one op-builder value; throws SynthigyError on failure. */
+  execOp<T>(t: TypedOp<T>, opts?: ExecOpts): Promise<T>
 
   // ── Read ──────────────────────────────────────────────────────────────────
 
@@ -1073,8 +1102,9 @@ export class SynthigyClient {
    */
   deployedModel(opts?: ExecOpts): Promise<Record<string, unknown>>
 
-  /** Who a call runs as, after `actingAs` — roles, superuser, and whether this client may act as users. */
+  /** Who a call runs as, after `actingSession` — roles, superuser, and whether this client may act as users. */
   whoami(opts?: ExecOpts): Promise<WhoAmI>
+
 
   /**
    * Deploy a dataset version from a modeler export — pass the export file's
@@ -1147,7 +1177,9 @@ export class SynthigyClient {
   ): SqlTemplateWatch<T>
 }
 
-export interface SqlTemplateWatchOpts extends WatchOpts {
+export interface SqlTemplateWatchOpts {
+  /** Closes the live watch when aborted. */
+  signal?: AbortSignal
   /** Entity names the SQL reads from. Required — used to compute the
    *  relation-xid watch interest. */
   entities: string[]
@@ -1155,7 +1187,7 @@ export interface SqlTemplateWatchOpts extends WatchOpts {
    *  SQL aggregates over fields that can change without inserts/deletes
    *  (e.g. avg(value) where existing rows' values are mutable). */
   records?: string[]
-  /** Forwarded to sqlTemplate() — actingAs, abort signal, etc. */
+  /** Forwarded to sqlTemplate() — actingSession, abort signal, etc. */
   searchOpts?: ExecOpts
 }
 
@@ -1170,6 +1202,8 @@ export interface SqlTemplateWatch<T = Record<string, unknown>> {
   refresh(): Promise<void>
   /** Async iterable of events. */
   readonly events: AsyncIterable<SqlTemplateWatchEvent<T> | WatchSentinel>
+  /** True once closed, by close() or because the engine refused its subscription. */
+  readonly closed: boolean
   /** Tear down the watch. */
   close(): void
 }
@@ -1181,12 +1215,20 @@ export type SqlTemplateWatchEvent<T = Record<string, unknown>> =
 // Live query / aggregate types
 // ============================================================================
 
-export interface WatchQueryOpts extends WatchOpts {
+export interface WatchQueryOpts {
+  /** Closes the live watch when aborted. */
+  signal?: AbortSignal
   /** Forwarded to search()/query() as the request's options bag. */
   searchOpts?: ExecOpts
+  /** Writes to the entity that re-run the query (default `['insert']`). Add `'update'` to catch a row an update brings into the filter; every update on the entity then wakes the query. */
+  entityOps?: ('insert' | 'update' | 'delete')[]
 }
 
-export interface XsqlWatchOpts extends WatchOpts {
+export interface XsqlWatchOpts {
+  /** Closes the live watch when aborted. */
+  signal?: AbortSignal
+  /** Writes to the entity that re-run the query (default `['insert']`); see WatchQueryOpts. */
+  entityOps?: ('insert' | 'update' | 'delete')[]
   /** Kebab-case root entity name — required so the SDK knows which
    *  relations to watch for new-member events. */
   entity: string
@@ -1226,6 +1268,8 @@ export interface QueryWatch<T = Record<string, unknown>> {
   ready(): Promise<void>
   refresh(): Promise<void>
   readonly events: AsyncIterable<QueryEvent<T>>
+  /** True once closed, by close() or because the engine refused its subscription. */
+  readonly closed: boolean
   close(): void
 }
 
@@ -1253,19 +1297,28 @@ export interface WatchInterest {
   /** Record xids to watch. Receives entity events for these records, and
    *  relation events where either side of the link is one of these records. */
   records?: string[]
-  /** Relation-type xids to watch. Receives link/unlink events for those types. */
+  /** Relation names (`'Movie.actors'`); receives `relation/touched` pokes for links on them. */
   relations?: string[]
+  /** Session id (`sid`) the records are watched through; events then carry no row values, re-read them with `actingSession`. */
+  actingSession?: string
   /** Ops to include; omit for all. */
   ops?: ('insert' | 'update' | 'delete' | 'link' | 'unlink')[]
+  /** Entity names; receives `entity/touched` pokes for writes to them. */
+  entities?: string[]
+  /** Ops the entity pokes are narrowed to; omit for all. */
+  entityOps?: ('insert' | 'update' | 'delete' | 'change')[]
+  /** Relation xids matched locally against link/unlink events. */
+  relationXids?: string[]
 }
 
 export interface WatchOpts {
   /**
    * 'coalesce' (default) — collapse repeated entity events on the same record
-   * into the latest state. 'lossless' — preserve every event; emit a 'paused'
-   * sentinel on overflow. 'sliding' — drop oldest on overflow (legacy).
+   * into the latest state; past `bufferSize` live events the oldest goes, while
+   * backfilled events and sentinels stay. 'lossless' — preserve every event;
+   * emit a 'paused' sentinel on overflow.
    */
-  backpressure?: 'coalesce' | 'lossless' | 'sliding'
+  backpressure?: 'coalesce' | 'lossless'
   /** Per-iterator buffer size (default 100). */
   bufferSize?: number
   signal?: AbortSignal
@@ -1316,6 +1369,8 @@ export type WatchSentinel =
   | { type: 'connection/resumed'; gap: [string | null, string | null] }
   | { type: 'schema/changed' }
   | { type: 'subscription/rejected'; reason: string; error?: SynthigyError | Error; records: string[] }
+  | { type: 'session/ended'; sid: string; code: string; records: string[] }
+  | { type: 'records/unreadable'; sid: string; code: string; records: string[] }
   | { type: 'paused' }
 
 export type WatchEvent = RecordEvent | RelationEvent | WatchSentinel
@@ -1325,8 +1380,11 @@ export interface Watch {
   readonly closed: boolean
   readonly events: AsyncIterable<WatchEvent>
 
+  /** @deprecated interest mutation will be removed in 0.8 — set the full interest at creation */
   add(xids: string[]): void
+  /** @deprecated interest mutation will be removed in 0.8 — set the full interest at creation */
   remove(xids: string[]): void
+  /** @deprecated interest mutation will be removed in 0.8 — set the full interest at creation */
   setInterest(interest: WatchInterest): void
 
   /** Resolves once the engine holds a subscription covering this watch (or it failed; a sentinel says so). */
@@ -1340,6 +1398,9 @@ export interface Watch {
 
 export interface SchemaWatch {
   readonly events: AsyncIterable<{ type: 'schema/changed' }>
+  readonly closed: boolean
+  /** Resolves once the engine streams model notices to this client. */
+  subscribed(): Promise<void>
   close(): void
 }
 
@@ -1386,6 +1447,23 @@ export function rel(selections: Selection, args?: Args, alias?: string): Relatio
 // ============================================================================
 // Operation builders
 // ============================================================================
+
+/** A generated op as a value — the wire operation plus how its result slot decodes. */
+export interface TypedOp<T> {
+  operation: Operation
+  unwrap: OpUnwrap
+  /** Type-only: the decoded result. Never set at runtime. */
+  readonly __result?: T
+}
+
+/** How a result slot decodes: `get` → record|null, `slice` → relation→boolean map, `list` → rows, `raw` → data as-is. */
+export type OpUnwrap = 'get' | 'slice' | 'list' | 'raw' | (string & {})
+
+/** Wrap a wire operation as an op-builder value for keyed `exec` / `execOp`. */
+export function typedOp<T>(operation: Operation, unwrap?: OpUnwrap): TypedOp<T>
+
+/** Decode one /data result slot — a failed op decodes to a SynthigyError value. */
+export function decodeOperationResult<T = unknown>(r: OperationResult, unwrap?: OpUnwrap): T | SynthigyError
 
 export const op: {
   search(entity: string, args: Args | undefined, selection: Selection): Operation
@@ -1446,7 +1524,7 @@ export function createClient(config?: ClientConfig): SynthigyClient
 
 // ============================================================================
 // Single-client layer — connect once, call the bare verbs, no client threading.
-// One process, one client; multiplex identity per-call with opts.actingAs.
+// One process, one client; multiplex identity per-call with opts.actingSession.
 // Verb types are derived from SynthigyClient so they never drift.
 // ============================================================================
 

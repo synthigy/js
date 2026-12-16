@@ -33,6 +33,16 @@ async function importGenerated() {
 }
 
 describe('codegen', () => {
+  it('refuses an op named "op", which collides with the builder map', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'synthigy-gen-'))
+    cpSync(path.join(here, 'fixtures', 'codegen'), path.join(dir, 'xsql'), { recursive: true })
+    const ir = path.join(dir, 'xsql', 'ops.ir.json')
+    writeFileSync(ir, readFileSync(ir, 'utf8').replace(/"name": *"list"/, '"name": "op"'))
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('SYNTHIGY_')))
+    assert.throws(() => execFileSync(process.execPath, [path.join(here, '..', 'codegen', 'codegen.mjs'),
+      path.join(dir, 'xsql'), path.join(dir, 'generated')], { env, stdio: 'pipe' }), /reserved/)
+  })
+
   it('emits @batch as one typed exec, a member error as a value', () => {
     const ops = generate()
     assert.match(ops, /export async function overview\(params\?: OverviewBatchParams, opts\?: ExecOpts\): Promise<OverviewBatch>/)
@@ -40,7 +50,7 @@ describe('codegen', () => {
     assert.match(ops, /"stats": DashboardStats\[\] \| SynthigyError/)
     assert.match(ops, /const r = await _client\.exec\(\[\n    op\.query\(`@search list\n/)
     assert.match(ops, /op\.sqlTemplate\(`/)
-    assert.match(ops, /import \{ connect, op, SynthigyError \} from/)
+    assert.match(ops, /import \{ connect, op, typedOp, decodeOperationResult \} from/)
   })
 
   it('a failed @batch member keeps the server error fields, doc, rule and attribute included', async () => {
@@ -61,6 +71,77 @@ describe('codegen', () => {
     }
   })
 
+  it('generated op builders share one keyed exec; failures are values, methods unchanged', async () => {
+    const gen = await importGenerated()
+    const { SynthigyError, disconnect } = await import('../src/index.js')
+    const bodies = []
+    // builders are pure — they build before any client exists
+    const stacked = gen.Movie.op.stack({ title: 'M' })
+    const counted = gen.Movie.op.count()
+    const listed  = gen.Movie.op.list({ limit: 5 })
+    const detail  = gen.Movie.op.detail({ xid: 'x' })
+    assert.equal(stacked.unwrap, 'raw')
+    assert.equal(detail.unwrap, 'get')
+    assert.equal(bodies.length, 0)
+    const responses = [
+      [
+        { ok: true, data: { count: 1 } },
+        { ok: true, data: [{ total: 3 }] },
+        { ok: false, error: { message: 'nope', code: 'FORBIDDEN' } },
+      ],
+      [{ ok: true, data: [{ total: 42 }] }],
+    ]
+    gen.configure({ endpoint: 'http://localhost', token: 't',
+      fetch: async (url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return new Response(JSON.stringify({ results: responses.shift() }))
+      } })
+    try {
+      const r = await gen.client().exec({ stacked, counted, listed })
+      assert.equal(bodies.length, 1)
+      assert.equal(bodies[0].operations.length, 3)
+      // key order = wire order: write, sql-template read, xsql read
+      assert.equal(bodies[0].operations[0].op, 'stack')
+      assert.equal(bodies[0].operations[0].entity, 'movie')
+      assert.equal(bodies[0].operations[1].op, 'sql-template')
+      assert.equal(bodies[0].operations[2].op, 'xsql')
+      assert.deepEqual(r.stacked, { count: 1 })
+      assert.deepEqual(r.counted, [{ total: 3 }])
+      assert.ok(r.listed instanceof SynthigyError)
+      assert.equal(r.listed.code, 'FORBIDDEN')
+      // generated methods run the same builders through execOp
+      assert.deepEqual(await gen.Movie.count(), [{ total: 42 }])
+    } finally {
+      disconnect()
+    }
+  })
+
+  it('keyed exec orders two dependent writes by key order', async () => {
+    const gen = await importGenerated()
+    const { disconnect } = await import('../src/index.js')
+    const bodies = []
+    gen.configure({ endpoint: 'http://localhost', token: 't',
+      fetch: async (url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return new Response(JSON.stringify({ results: [
+          { ok: true, data: { count: 1 } }, { ok: true, data: { count: 1 } },
+        ] }))
+      } })
+    try {
+      const xid = 'm-1'
+      await gen.client().exec({
+        movie: gen.Movie.op.stack({ xid, title: 'T' }),
+        rating: gen.UserRating.op.stack({ value: 5, movie: { xid } }),
+      })
+      assert.equal(bodies[0].operations[0].entity, 'movie')
+      assert.equal(bodies[0].operations[0].data.xid, 'm-1')
+      assert.equal(bodies[0].operations[1].entity, 'user_rating')
+      assert.deepEqual(bodies[0].operations[1].data.movie, { xid: 'm-1' })
+    } finally {
+      disconnect()
+    }
+  })
+
   it('types operations from the IR, outside the entity Pick and the Sel', () => {
     const ops = generate()
     assert.match(ops, /export type MovieList = Pick<_Movie, "xid" \| "title" \| "release_year"> & \{/)
@@ -74,7 +155,7 @@ describe('codegen', () => {
     assert.match(ops, /stale\(params: MovieStaleParams, opts\?: ExecOpts\): Promise<MovieStale\[\]>/)
     assert.match(ops, /export type MovieUncast = Record<string, boolean>\n/)
     assert.doesNotMatch(ops, /MovieUncastSel/)
-    assert.match(ops, /uncast\(params: MovieUncastParams, opts\?: ExecOpts\): Promise<MovieUncast> \{\n    return _client\.query<MovieUncast>\(`@slice uncast\n/)
+    assert.match(ops, /uncast\(params: MovieUncastParams, opts\?: ExecOpts\): Promise<MovieUncast> \{\n    return _client\.execOp\(Movie\.op\.uncast\(params \?\? \{\}\), opts\)\n  \}/)
     assert.match(ops, /"uncast": MovieUncast \| SynthigyError\n  "stale": MovieStale\[\] \| SynthigyError/)
   })
 

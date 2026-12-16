@@ -1,6 +1,6 @@
 import { describe, it, mock, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { createClient, eq, neq, gt, gte, lt, lte, in_, nin, like, ilike, isNull, isNotNull, rel, op, SynthigyError, composeTree, composeForest, MemoryLoginStore } from '../src/index.js'
+import { createClient, newXid, eq, neq, gt, gte, lt, lte, in_, nin, like, ilike, isNull, isNotNull, rel, op, typedOp, decodeOperationResult, SynthigyError, composeTree, composeForest, MemoryLoginStore } from '../src/index.js'
 
 // Mock fetch globally
 const mockFetch = mock.fn()
@@ -81,7 +81,7 @@ describe('search', () => {
       const body = JSON.parse(opts.body)
       assert.equal(url, 'http://localhost/data')
       assert.equal(opts.headers['Authorization'], 'Bearer test-token')
-      assert.equal(body.acting_as, undefined)
+      assert.equal(body.acting_sid, undefined)
       assert.deepEqual(body.operations[0], {
         op: 'search',
         entity: 'user',
@@ -101,7 +101,7 @@ describe('search', () => {
     assert.deepEqual(users, [{ name: 'Alice' }])
   })
 
-  it('passes actingAs per request', async () => {
+  it('passes actingSession per request', async () => {
     const client = createClient({
       endpoint: 'http://localhost',
       token: 'test-token',
@@ -109,16 +109,16 @@ describe('search', () => {
 
     mockFetch.mock.mockImplementation(async (url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, 'user-123')
+      assert.equal(body.acting_sid, 'user-123')
       return mockResponse(200, {
         results: [{ data: [], ok: true }],
       })
     })
 
-    await client.search('user', {}, { name: null }, { actingAs: 'user-123' })
+    await client.search('user', {}, { name: null }, { actingSession: 'user-123' })
   })
 
-  it('does not include acting_as when not provided', async () => {
+  it('does not include acting_sid when not provided', async () => {
     const client = createClient({
       endpoint: 'http://localhost',
       token: 'test-token',
@@ -126,7 +126,7 @@ describe('search', () => {
 
     mockFetch.mock.mockImplementation(async (url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, undefined)
+      assert.equal(body.acting_sid, undefined)
       return mockResponse(200, {
         results: [{ data: [], ok: true }],
       })
@@ -151,7 +151,7 @@ describe('search', () => {
 describe('exec', () => {
   beforeEach(() => mockFetch.mock.resetCalls())
 
-  it('sends multiple operations with actingAs', async () => {
+  it('sends multiple operations with actingSession', async () => {
     const client = createClient({
       endpoint: 'http://localhost',
       token: 'test-token',
@@ -159,7 +159,7 @@ describe('exec', () => {
 
     mockFetch.mock.mockImplementation(async (url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, 'user-456')
+      assert.equal(body.acting_sid, 'user-456')
       assert.equal(body.operations.length, 2)
       assert.equal(body.operations[0].op, 'slice')
       assert.equal(body.operations[1].op, 'stack')
@@ -174,7 +174,7 @@ describe('exec', () => {
     const results = await client.exec([
       op.slice('user', { euuid: 'u-1', roles: [{ euuid: 'r-old' }] }),
       op.stack('user', { euuid: 'u-1', roles: [{ euuid: 'r-new' }] }),
-    ], { actingAs: 'user-456' })
+    ], { actingSession: 'user-456' })
 
     assert.equal(results.length, 2)
     assert.ok(results[0].ok)
@@ -218,31 +218,176 @@ describe('exec', () => {
   })
 })
 
-describe('mutations with actingAs', () => {
+describe('keyed exec', () => {
   beforeEach(() => mockFetch.mock.resetCalls())
 
-  it('sync passes actingAs', async () => {
+  it('one request in key order, decoding per unwrap, a failed op as a value', async () => {
+    const client = createClient({ endpoint: 'http://localhost', token: 't' })
+    const bodies = []
+    mockFetch.mock.mockImplementation(async (url, opts) => {
+      bodies.push(JSON.parse(opts.body))
+      return mockResponse(200, {
+        results: [
+          { data: { count: 1 }, ok: true },
+          { error: { message: 'nope', code: 'FORBIDDEN' }, ok: false },
+          { data: [{ total: 3 }], ok: true },
+        ],
+      })
+    })
+
+    const r = await client.exec({
+      write: typedOp(op.stack('movie', { title: 'M' }), 'raw'),
+      read: typedOp(op.search('movie', {}, { title: null }), 'search'),
+      tpl: typedOp(op.sqlTemplate('SELECT 1'), 'list'),
+    }, { actingSession: 's-1', keyFormat: 'camel' })
+
+    assert.equal(bodies.length, 1)
+    assert.equal(bodies[0].operations.length, 3)
+    assert.equal(bodies[0].operations[0].op, 'stack')
+    assert.equal(bodies[0].operations[1].op, 'search')
+    assert.equal(bodies[0].operations[2].op, 'sql-template')
+    assert.equal(bodies[0].acting_sid, 's-1')
+    assert.equal(bodies[0].key_format, 'camel')
+    assert.deepEqual(r.write, { count: 1 })
+    assert.ok(r.read instanceof SynthigyError)
+    assert.equal(r.read.code, 'FORBIDDEN')
+    assert.deepEqual(r.tpl, [{ total: 3 }])
+  })
+
+  it('throwOnError makes the first failed slot throw', async () => {
+    const client = createClient({ endpoint: 'http://localhost', token: 't' })
+    mockFetch.mock.mockImplementation(async () =>
+      mockResponse(200, {
+        results: [
+          { data: null, ok: true },
+          { error: { message: 'nope', code: 'FORBIDDEN' }, ok: false },
+        ],
+      })
+    )
+
+    await assert.rejects(
+      () => client.exec({
+        a: typedOp(op.search('movie', {}, { title: null }), 'search'),
+        b: typedOp(op.search('movie', {}, { title: null }), 'search'),
+      }, { throwOnError: true }),
+      (err) => err instanceof SynthigyError && err.code === 'FORBIDDEN'
+    )
+  })
+
+  it('passes raw operations through as OperationResult, get decodes null, slice decodes {}', async () => {
+    const client = createClient({ endpoint: 'http://localhost', token: 't' })
+    mockFetch.mock.mockImplementation(async () =>
+      mockResponse(200, {
+        results: [
+          { data: [{ name: 'A' }], ok: true },
+          { data: null, ok: true },
+          { data: null, ok: true },
+        ],
+      })
+    )
+
+    const r = await client.exec({
+      raw: op.search('movie', {}, { title: null }),
+      one: typedOp(op.get('movie', { xid: 'x' }, { title: null }), 'get'),
+      rel: typedOp(op.slice('movie', { xid: 'x' }), 'slice'),
+    })
+
+    assert.deepEqual(r.raw, { ok: true, data: [{ name: 'A' }] })
+    assert.equal(r.one, null)
+    assert.deepEqual(r.rel, {})
+  })
+
+  it('execOp decodes and throws on failure', async () => {
+    const client = createClient({ endpoint: 'http://localhost', token: 't' })
+    mockFetch.mock.mockImplementation(async () =>
+      mockResponse(200, { results: [{ data: [{ total: 7 }], ok: true }] })
+    )
+    assert.deepEqual(await client.execOp(typedOp(op.sqlTemplate('SELECT 7'), 'list')), [{ total: 7 }])
+
+    mockFetch.mock.mockImplementation(async () =>
+      mockResponse(200, { results: [{ error: { message: 'boom', code: 'OPERATION_ERROR' }, ok: false }] })
+    )
+    await assert.rejects(
+      () => client.execOp(typedOp(op.sqlTemplate('SELECT 1'), 'list')),
+      (err) => err instanceof SynthigyError && err.code === 'OPERATION_ERROR'
+    )
+  })
+
+  it('a keyed exec failure carries the response request-id', async () => {
+    const client = createClient({ endpoint: 'http://localhost', token: 't' })
+    mockFetch.mock.mockImplementation(async () => ({
+      ...mockResponse(200, { results: [{ error: { message: 'no', code: 'FORBIDDEN' }, ok: false }] }),
+      headers: { get: (h) => (h.toLowerCase() === 'x-request-id' ? 'rq-9' : null) },
+    }))
+    const r = await client.exec({ bad: typedOp(op.search('movie', {}, { title: null }), 'list') })
+    assert.ok(r.bad instanceof SynthigyError)
+    assert.equal(r.bad.requestId, 'rq-9')
+  })
+
+  it('newXid mints 22-char base58 ids that carry UUIDv4 bits', () => {
+    const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+    const ids = new Set()
+    for (let i = 0; i < 500; i++) {
+      const x = newXid()
+      assert.match(x, /^[1-9A-HJ-NP-Za-km-z]{22}$/)
+      let n = 0n
+      for (const ch of x) n = n * 58n + BigInt(B58.indexOf(ch))
+      const hex = n.toString(16).padStart(32, '0')
+      assert.equal(hex[12], '4', 'version nibble')
+      assert.ok('89ab'.includes(hex[16]), 'variant bits')
+      ids.add(x)
+    }
+    assert.equal(ids.size, 500)
+  })
+
+  it('decodeOperationResult defaults message and code for a failed slot without an error', () => {
+    const e = decodeOperationResult({ ok: false })
+    assert.equal(e.message, 'operation failed')
+    assert.equal(e.code, 'OPERATION_FAILED')
+  })
+
+  it('keyed exec rejects integer-like aliases, which JS would reorder', async () => {
+    const c = createClient({ token: 't', endpoint: 'http://example.test' })
+    await assert.rejects(() => c.exec({ b: { operation: {} }, 1: { operation: {} } }), TypeError)
+  })
+
+  it('decodeOperationResult keeps doc, rule, attribute and requestId on failures', () => {
+    const e = decodeOperationResult({
+      ok: false,
+      _requestId: 'rq-1',
+      error: { message: 'no', code: 'ATTRIBUTE_FORBIDDEN', hint: 'h', rule: 'r', doc: 'd', attribute: 'a' },
+    }, 'search')
+    assert.ok(e instanceof SynthigyError)
+    assert.deepEqual([e.code, e.hint, e.rule, e.doc, e.attribute, e.requestId],
+      ['ATTRIBUTE_FORBIDDEN', 'h', 'r', 'd', 'a', 'rq-1'])
+  })
+})
+
+describe('mutations with actingSession', () => {
+  beforeEach(() => mockFetch.mock.resetCalls())
+
+  it('sync passes actingSession', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
 
     mockFetch.mock.mockImplementation(async (url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, 'u-1')
+      assert.equal(body.acting_sid, 'u-1')
       assert.equal(body.operations[0].op, 'sync')
       assert.deepEqual(body.operations[0].data, { xid: 'x', name: 'Alice' })
       return mockResponse(200, { results: [{ data: { xid: 'x' }, ok: true }] })
     })
 
-    await client.sync('user', { xid: 'x', name: 'Alice' }, { actingAs: 'u-1' })
+    await client.sync('user', { xid: 'x', name: 'Alice' }, { actingSession: 'u-1' })
   })
 
-  it('delete passes actingAs', async () => {
+  it('delete passes actingSession', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
 
     mockFetch.mock.mockImplementation(async () =>
       mockResponse(200, { results: [{ data: null, ok: true }] })
     )
 
-    await client.delete('user', { xid: 'x' }, { actingAs: 'u-1' })
+    await client.delete('user', { xid: 'x' }, { actingSession: 'u-1' })
   })
 })
 
@@ -271,7 +416,7 @@ describe('error handling', () => {
     for (const [code, category, retryable] of [
       ['BAD_DATA_SHAPE', 'validation', false], ['REF_NOT_FOUND', 'not_found', false],
       ['GUARD_VIOLATION', 'conflict', false], ['DB_UNAVAILABLE', 'internal', true],
-      ['DB_ERROR', 'internal', false],
+      ['DB_ERROR', 'internal', false], ['UNKNOWN_GRANTEE', 'validation', false],
     ]) {
       const e = new SynthigyError('x', code)
       assert.deepEqual([e.category, e.retryable], [category, retryable], code)
@@ -917,9 +1062,9 @@ describe('client credentials', () => {
 describe('whoami', () => {
   beforeEach(() => mockFetch.mock.resetCalls())
 
-  it('sends op whoami with acting_as and returns the identity', async () => {
+  it('sends op whoami with acting_sid and returns the identity', async () => {
     const me = { xid: 'x-bgates', name: 'bgates', active: true, superuser: false,
-                 roles: ['Viewer'], groups: [], client: { id: 'viewer', trusted: true } }
+                 roles: ['Viewer'], groups: [], client: { id: 'viewer', may_act: true } }
     let sent
     mockFetch.mock.mockImplementation(async (_url, opts) => {
       sent = JSON.parse(opts.body)
@@ -927,9 +1072,9 @@ describe('whoami', () => {
     })
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
 
-    assert.deepEqual(await client.whoami({ actingAs: 'x-bgates' }), me)
+    assert.deepEqual(await client.whoami({ actingSession: 'x-bgates' }), me)
     assert.deepEqual(sent.operations, [{ op: 'whoami' }])
-    assert.equal(sent.acting_as, 'x-bgates')
+    assert.equal(sent.acting_sid, 'x-bgates')
     assert.deepEqual(op.whoami(), { op: 'whoami' })
   })
 })
@@ -1190,12 +1335,12 @@ describe('write ops', () => {
     await client.purge('User', { active: eq(false) }, { xid: null, name: null })
   })
 
-  it('claim sends claim op with args, selection and actingAs', async () => {
+  it('claim sends claim op with args, selection and actingSession', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
 
     mockFetch.mock.mockImplementation(async (url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, 'u-1')
+      assert.equal(body.acting_sid, 'u-1')
       assert.equal(body.key_format, 'camel')
       assert.deepEqual(body.operations[0], {
         op: 'claim', entity: 'Job', args: { status: { _eq: 'open' }, _limit: 2 }, selections: { xid: null },
@@ -1203,7 +1348,7 @@ describe('write ops', () => {
       return mockResponse(200, { results: [{ data: [{ xid: 'j-1' }], ok: true }] })
     })
 
-    const rows = await client.claim('Job', { status: eq('open'), _limit: 2 }, ['xid'], { actingAs: 'u-1', keyFormat: 'camel' })
+    const rows = await client.claim('Job', { status: eq('open'), _limit: 2 }, ['xid'], { actingSession: 'u-1', keyFormat: 'camel' })
     assert.deepEqual(rows, [{ xid: 'j-1' }])
   })
 
@@ -1212,14 +1357,14 @@ describe('write ops', () => {
 
     mockFetch.mock.mockImplementation(async (url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, 'u-1')
+      assert.equal(body.acting_sid, 'u-1')
       assert.deepEqual(body.operations[0], {
         op: 'claim', entity: 'Job', args: { xid: { _in: ['j-1', 'j-2'] }, _limit: 2 }, selections: { xid: null },
       })
       return mockResponse(200, { results: [{ data: [{ xid: 'j-1' }], ok: true }] })
     })
 
-    assert.deepEqual(await client.renew('Job', ['j-1', 'j-2'], undefined, { actingAs: 'u-1' }), [{ xid: 'j-1' }])
+    assert.deepEqual(await client.renew('Job', ['j-1', 'j-2'], undefined, { actingSession: 'u-1' }), [{ xid: 'j-1' }])
     mockFetch.mock.resetCalls()
     assert.deepEqual(await client.renew('Job', []), [])
     assert.equal(mockFetch.mock.callCount(), 0)
@@ -1230,11 +1375,11 @@ describe('write ops', () => {
 
     mockFetch.mock.mockImplementation(async (url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, 'u-1')
+      assert.equal(body.acting_sid, 'u-1')
       assert.deepEqual(body.operations[0], { op: 'release', entity: 'Job', data: ['j-1'] })
       return mockResponse(200, { results: [{ data: 1, ok: true }] })
     })
-    assert.equal(await client.release('Job', ['j-1'], { actingAs: 'u-1' }), 1)
+    assert.equal(await client.release('Job', ['j-1'], { actingSession: 'u-1' }), 1)
 
     mockFetch.mock.mockImplementation(async () =>
       mockResponse(200, { results: [{ ok: false, error: { code: 'RECORD_LOCKED', message: 'held' } }] }))
@@ -1588,17 +1733,17 @@ describe('query (XSQL + named params)', () => {
     await client.query(`name\n`, undefined, { entity: 'User' })
   })
 
-  it('passes actingAs through opts', async () => {
+  it('passes actingSession through opts', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
 
     mockFetch.mock.mockImplementation(async (_url, opts) => {
       const body = JSON.parse(opts.body)
-      assert.equal(body.acting_as, 'user-xid-1')
+      assert.equal(body.acting_sid, 'user-xid-1')
       return mockResponse(200, { results: [{ ok: true, data: [] }] })
     })
 
     await client.query(`name\n`, undefined,
-      { entity: 'User', actingAs: 'user-xid-1' })
+      { entity: 'User', actingSession: 'user-xid-1' })
   })
 
   it('surfaces PARAM_MISSING errors as SynthigyError', async () => {
@@ -1871,7 +2016,7 @@ describe('login', () => {
       assert.ok(body.includes('client_secret=s3cret'))
       assert.ok(body.includes(`code_verifier=${login.codeVerifier}`))
       return mockResponse(200, {
-        access_token: 'at', refresh_token: 'rt', scope: 'openid email',
+        access_token: idToken({ sid: 'sid-1', client_id: 'app' }), refresh_token: 'rt', scope: 'openid email',
         id_token: idToken({ sub: 'alice', xid: 'user-xid-1', nonce: login.nonce }),
       })
     })
@@ -1880,10 +2025,10 @@ describe('login', () => {
       code: 'the-code', state, redirectUri: 'http://app/cb',
     })
     assert.deepEqual(out.user, {
-      xid: 'user-xid-1', name: 'alice', scopes: ['openid', 'email'],
-    })
+      xid: 'user-xid-1', name: 'alice', sid: 'sid-1', scopes: ['openid', 'email'],
+    }, 'the sid rides in the access token and comes back for actingSession')
     assert.equal(out.returnTo, '/r')
-    assert.equal(out.tokens.access_token, 'at')
+    assert.equal(typeof out.tokens.access_token, 'string')
   })
 
   it('rejects an id_token whose nonce is not the one this login started with', async () => {
@@ -2215,11 +2360,11 @@ describe('history', () => {
     mockFetch.mock.mockImplementation(async (_url, opts) => {
       const body = JSON.parse(opts.body)
       assert.equal(body.op, 'since')
-      assert.deepEqual(body.opts, { cursor: 't1', track: 'relation', limit: 25 })
+      assert.deepEqual(body.opts, { cursor: 't1', seq: 0, track: 'relation', limit: 25 })
       return mockResponse(200, { op: 'since', result: [] })
     })
 
-    await client.history.since({ cursor: 't1', track: 'relation', limit: 25 })
+    await client.history.since({ cursor: 't1', seq: 0, track: 'relation', limit: 25 })
   })
 
   it('throws HISTORY_UNAVAILABLE on 404', async () => {
@@ -2448,30 +2593,30 @@ describe('keyFormat', () => {
   })
 })
 
-describe('actingAs is per call', () => {
+describe('actingSession is per call', () => {
   beforeEach(() => mockFetch.mock.resetCalls())
 
-  it('a client-wide actingAs is refused', () => {
-    assert.throws(() => createClient({ endpoint: 'http://localhost', token: 't', actingAs: 'u-default' }),
+  it('a client-wide actingSession is refused', () => {
+    assert.throws(() => createClient({ endpoint: 'http://localhost', token: 't', actingSession: 'u-default' }),
       (e) => e.code === 'CONFIG_ERROR')
   })
 
-  it('without per-call actingAs the request runs as the client', async () => {
+  it('without per-call actingSession the request runs as the client', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
     mockFetch.mock.mockImplementation(async (url, opts) => {
-      assert.equal(JSON.parse(opts.body).acting_as, undefined)
+      assert.equal(JSON.parse(opts.body).acting_sid, undefined)
       return mockResponse(200, { results: [{ data: [], ok: true }] })
     })
     await client.search('User', {}, ['name'])
   })
 
-  it('per-call actingAs is sent', async () => {
+  it('per-call actingSession is sent', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
     mockFetch.mock.mockImplementation(async (url, opts) => {
-      assert.equal(JSON.parse(opts.body).acting_as, 'u-call')
+      assert.equal(JSON.parse(opts.body).acting_sid, 'u-call')
       return mockResponse(200, { results: [{ data: [], ok: true }] })
     })
-    await client.search('User', {}, ['name'], { actingAs: 'u-call' })
+    await client.search('User', {}, ['name'], { actingSession: 'u-call' })
   })
 })
 
@@ -2839,5 +2984,27 @@ describe('deploy / destroy', () => {
   it('op builders match the client methods', () => {
     assert.deepEqual(op.deploy('x'), { op: 'deploy', data: 'x' })
     assert.deepEqual(op.destroy('ds-1'), { op: 'delete', entity: 'dataset', data: { xid: 'ds-1' } })
+  })
+})
+
+describe('acting through a session', () => {
+  let mockFetch
+  beforeEach(() => { mockFetch = mock.fn() })
+
+  const client = () => createClient({ endpoint: 'http://localhost', token: 't', fetch: mockFetch })
+  const respond = (rows) => mockFetch.mock.mockImplementation(async (_u, opts) => {
+    const body = JSON.parse(opts.body)
+    return mockResponse(200, { results: body.operations.map((_o, i) => ({ ok: true, data: rows[i] ?? [] })) })
+  })
+
+  it('actingSession sends acting_sid and nothing else', async () => {
+    respond([[]])
+    await client().search('User', {}, ['name'], { actingSession: 'sid-1' })
+    const body = JSON.parse(mockFetch.mock.calls[0].arguments[1].body)
+    assert.equal(body.acting_sid, 'sid-1')
+  })
+
+  it('the client has no createSession: sessions come from the login', () => {
+    assert.equal('createSession' in client(), false)
   })
 })

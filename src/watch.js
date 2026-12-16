@@ -1,27 +1,4 @@
-/**
- * Live data primitive — `client.watch()` and `client.watchSchema()`.
- *
- * Design:
- *
- *   - Client opens many `watch()`es; SDK fuses them onto ONE SSE
- *     connection and ONE consolidated POST /data/subscription/set.
- *   - Each Watch yields a thin, schema-resolved event stream.
- *   - `before`/`after` keys are resolved from attr-xid → attribute-name
- *     using a SchemaResolver fed by `client.schema()`; refreshed on
- *     `runtime-model` deploy events.
- *   - Coalesce-per-record by default — multiple pending updates on the
- *     same record collapse to the latest `after`. No silent UI drift
- *     across records; consumers can pick `lossless` or `sliding` modes
- *     when they want different.
- *   - Fresh AsyncIterator per `for await` so multiple consumers can
- *     share one Watch (e.g. siblings in a component tree).
- *   - Reconnect is transparent; consumer sees a `connection/resumed`
- *     sentinel on the same stream.
- *
- * This module covers the `watch(interest)` primitive and its schema
- * resolver. The higher-level `watchQuery` / `watchSqlTemplate` build on
- * it and live in watch-query.js.
- */
+/** `client.watch()` and `client.watchSchema()`: live record events over one shared stream (notes: docs/plans/sdk/JS-WATCH-LAYER.md). */
 
 // ============================================================================
 // Errors
@@ -40,17 +17,7 @@ export class WatchError extends Error {
 // Schema resolver — attr-xid → attribute-name, entity-xid → entity-name
 // ============================================================================
 
-/**
- * Lazy cache: fetches `client.schema()` once per client, parses out the
- * xid maps, refreshes on `runtime-model` deploy events. One per client.
- *
- * `schema` is plain JSON, IAM-projected, and carries
- * `:xid` per entity + `:xids {:attributes, :relations}` map — exactly
- * what the resolver needs to translate plug envelopes (which key
- * `before`/`after` by attribute xid) back to attribute names.
- *
- * @private
- */
+/** Attribute and entity xid to name maps from `client.schema()`, one per client. @private */
 class SchemaResolver {
   constructor(client) {
     this._client = client
@@ -160,16 +127,10 @@ function kebab(s) {
 // Coalescing buffer — one per AsyncIterator
 // ============================================================================
 
-/**
- * Append-and-await queue with coalescing semantics:
- *   - 'coalesce' (default): updates on the same record collapse;
- *      delete supersedes prior updates; relations + adds always preserved
- *   - 'lossless':           every event preserved; emits a 'paused'
- *                            sentinel if `bufferSize` is exceeded
- *   - 'sliding':            drop oldest when full (legacy SSE behaviour)
- *
- * @private
- */
+const SENTINELS = new Set(['connection/resumed', 'session/ended', 'records/unreadable', 'schema/changed', 'subscription/rejected', 'paused'])
+const isKept = (ev) => ev.fromBackfill || SENTINELS.has(ev.type)
+
+/** Per-iterator event queue, `coalesce` or `lossless`. @private */
 export class CoalesceBuffer {
   constructor({ mode = 'coalesce', size = 100 } = {}) {
     this._mode = mode
@@ -188,27 +149,28 @@ export class CoalesceBuffer {
       const existing = this._byRecord.get(xid)
       if (existing !== undefined) {
         const prev = this._queue[existing]
-        if (ev.type === 'record/delete') {
-          // Delete supersedes — replace prior in place.
-          this._queue[existing] = ev
-          return this._wake()
+        if (!prev.fromBackfill && !ev.fromBackfill && prev.type !== 'record/delete') {
+          if (ev.type === 'record/delete') {
+            this._queue[existing] = ev
+            return this._wake()
+          }
+          if (ev.type === 'record/update') {
+            const merged = {
+              ...ev,
+              type: prev.type,
+              after: prev.after && ev.after ? { ...prev.after, ...ev.after } : (ev.after ?? prev.after),
+              changed: unionChanged(prev.changed, ev.changed),
+            }
+            if (prev.type === 'record/insert') delete merged.before
+            else merged.before = prev.before ?? ev.before
+            this._queue[existing] = merged
+            return this._wake()
+          }
         }
-        if (prev.type === 'record/delete') return                // delete already wins
-        // Merge updates: latest 'after' wins; union 'changed'; keep earliest
-        // 'before' so the diff reflects "what the consumer last saw" → "current".
-        this._queue[existing] = {
-          ...ev,
-          before: prev.before ?? ev.before,
-          changed: unionChanged(prev.changed, ev.changed),
-        }
-        return this._wake()
       }
     }
-    if (this._queue.length >= this._size) {
-      if (this._mode === 'sliding') {
-        const dropped = this._queue.shift()
-        this._reindexAfterShift(dropped)
-      } else if (this._mode === 'lossless') {
+    if (!isKept(ev) && this._queue.length >= this._size && this._live() >= this._size) {
+      if (this._mode === 'lossless') {
         if (!this._paused) {
           this._paused = true
           this._queue.push({ type: 'paused' })
@@ -216,11 +178,19 @@ export class CoalesceBuffer {
         }
         return                                                   // already paused; drop silently
       }
+      this._queue.splice(this._queue.findIndex((e) => !isKept(e)), 1)
+      this._reindexAfterShift()
     }
     if (ev.type?.startsWith('record/')) this._byRecord.set(ev.record, this._queue.length)
     this._queue.push(ev)
-    this._paused = false
+    if (!isKept(ev)) this._paused = false
     this._wake()
+  }
+
+  _live() {
+    let n = 0
+    for (const e of this._queue) if (!isKept(e)) n++
+    return n
   }
 
   async next() {
@@ -274,15 +244,7 @@ function unionChanged(a, b) {
 // WatchMultiplexer — one per client. Owns the single SSE + the union set.
 // ============================================================================
 
-/**
- * Internal state for one client:
- *   - the single SSE session
- *   - the union of all live Watches' interests
- *   - the list of live Watches (with their interests + iterators)
- *   - the schema resolver
- *
- * @private
- */
+/** One client's stream, watches and subscription union. @private */
 export class WatchMultiplexer {
   constructor(client, { schema = true, keepAlive = false } = {}) {
     this._client = client
@@ -297,6 +259,7 @@ export class WatchMultiplexer {
     this._ssePromise = null
     this._flushScheduled = false
     this._flushInflight = null        // promise chain — serialize POSTs
+    this._afterFlush = []
     this._lastUnion = null            // for change detection
     // True once the SSE fetch has handshaken at least once. Before this,
     // any /data/subscription/set POST would race the server's stream
@@ -351,13 +314,16 @@ export class WatchMultiplexer {
   }
 
   /** Called by a Watch when its interest changes (add/remove/setInterest). */
-  notifyInterestChanged() { this._scheduleFlush() }
+  notifyInterestChanged(settled) { this._scheduleFlush(settled) }
 
-  _scheduleFlush() {
+  /** Posts the union on the next microtask; `settled` runs once that post has settled, either way. */
+  _scheduleFlush(settled) {
+    if (settled) this._afterFlush.push(settled)
     if (this._flushScheduled) return
     this._flushScheduled = true
     queueMicrotask(() => {
       this._flushScheduled = false
+      const after = this._afterFlush.splice(0)
       // Serialize: chain the next flush after any in-flight POST so the
       // server always observes the LATEST union last. Without this, two
       // POSTs can race and the smaller (older) union can land last.
@@ -367,14 +333,17 @@ export class WatchMultiplexer {
       )
       this._flushInflight = next
       next.catch((e) => {
-        for (const w of this._watches) w._pushSentinel({
+        const faulty = REFUSED_NAME_CODES.has(e?.code) ? [...this._watches].filter((w) => namesRefused(w.interest, e)) : []
+        for (const w of faulty.length ? faulty : [...this._watches]) w._pushSentinel({
           type: 'subscription/rejected',
           reason: e?.message ?? 'set-subscriptions failed',
           error: e,
           records: [],
         })
+        for (const w of faulty) { w._endResume?.(); w.close() }
       }).finally(() => {
         if (this._flushInflight === next) this._flushInflight = null
+        for (const f of after) f()
       })
     })
   }
@@ -399,14 +368,37 @@ export class WatchMultiplexer {
     if (!stream) return false
     if (sig === this._lastUnion) return true
     try {
-      await this._client._setSubscriptions(items, { stream })
+      const res = await this._client._setSubscriptions(items, { stream })
       if (this._streamId !== stream) return false
       this._lastUnion = sig
+      this._applySessions(res?.sessions)
       return true
     } catch (e) {
       if (e?.code !== 'STREAM_NOT_FOUND') throw e
       if (this._streamId === stream) this._streamId = null
       return false
+    }
+  }
+
+  _endSession(sid, code) {
+    for (const w of [...this._watches]) {
+      if (w.interest.actingSession !== sid) continue
+      w._pushSentinel({ type: 'session/ended', sid, code, records: [] })
+      w.close()
+    }
+  }
+
+  _applySessions(sessions) {
+    for (const [sid, { code, records }] of Object.entries(sessions ?? {})) {
+      if (!records) { this._endSession(sid, code); continue }
+      const gone = new Set(records)
+      for (const w of [...this._watches]) {
+        if (w.interest.actingSession !== sid) continue
+        const lost = (w.interest.records ?? []).filter((x) => gone.has(x))
+        if (!lost.length) continue
+        w._pushSentinel({ type: 'records/unreadable', sid, code, records: lost })
+        w._setInterest({ ...w.interest, records: w.interest.records.filter((x) => !gone.has(x)) })
+      }
     }
   }
 
@@ -423,33 +415,44 @@ export class WatchMultiplexer {
     //     data track narrows by `records`/`endpoint-xids` server-side).
     //   - i.relations — relation NAME Set ("Movie.actors") for the
     //     new relation track on the wire.
-    const records = new Set()
+    const bySid = new Map()
     const entities = new Set()
+    const entityOps = new Set()
+    let anyEntityAllOps = false
     const namedRelations = new Set()
-    const ops = new Set()
-    let anyOps = false, allOps = false
     for (const w of this._watches) {
       const i = w.interest
-      if (i.records)   for (const x of i.records)   records.add(x)
-      if (i.entities)  for (const e of i.entities)  entities.add(e)
+      if (i.records?.length) {
+        const key = i.actingSession ?? null
+        const g = bySid.get(key) ?? { records: new Set(), ops: new Set(), anyOps: false, allOps: false }
+        bySid.set(key, g)
+        for (const x of i.records) g.records.add(x)
+        if (i.ops?.length) { g.anyOps = true; for (const o of i.ops) g.ops.add(o) } else g.allOps = true
+      }
+      if (i.entities) {
+        for (const e of i.entities) entities.add(e)
+        if (i.entityOps?.length) { for (const o of i.entityOps) entityOps.add(o) }
+        else anyEntityAllOps = true
+      }
       if (i.relations) for (const r of i.relations) namedRelations.add(r)
-      if (i.records?.length && !i.ops?.length) allOps = true
-      if (i.records?.length && i.ops?.length) { anyOps = true; for (const o of i.ops) ops.add(o) }
     }
-    // Wire items: one per track that has interest.
+    // Wire items: one data item per session id (null = the client's own), then one per other track.
     const items = []
-    if (records.size) {
-      const item = { type: 'data', records: [...records].sort() }
-      if (anyOps && !allOps) item.operations = [...ops].sort()
+    for (const [sid, g] of [...bySid].sort(([a], [b]) => String(a).localeCompare(String(b)))) {
+      const item = { type: 'data', records: [...g.records].sort() }
+      if (sid) item.acting_sid = sid
+      if (g.anyOps && !g.allOps) item.operations = [...g.ops].sort()
       items.push(item)
     }
     if (entities.size) {
-      items.push({ type: 'entity', entities: [...entities].sort() })
+      const item = { type: 'entity', entities: [...entities].sort() }
+      if (!anyEntityAllOps && entityOps.size) item.operations = [...entityOps].sort()
+      items.push(item)
     }
     if (namedRelations.size) {
       items.push({ type: 'relation', relations: [...namedRelations].sort() })
     }
-    if (this._wantSchema) items.push({ type: 'runtime-model' })
+    if (this._wantSchema || [...this._watches].some((w) => w instanceof SchemaWatch)) items.push({ type: 'runtime-model' })
 
     return this._postToStream(items, JSON.stringify(items))
   }
@@ -484,6 +487,7 @@ export class WatchMultiplexer {
    */
   async _runSse(signal) {
     let firstSession = true
+    let dropped = null
     const debug = typeof process !== 'undefined' && process.env?.SDK_DEBUG
     for (;;) {
       if (signal.aborted) return
@@ -510,28 +514,37 @@ export class WatchMultiplexer {
           // the mux as "SSE-opened-at-least-once" so subsequent
           // register/interest-change can flush directly without racing.
           if (ev?.type === 'sse/open') {
-            if (!firstSession) this._fanOutSentinel({ type: 'connection/resumed', gap: [null, null] })
-            firstSession = false
+            if (this._streamId !== ev.stream) this._flushInflight = null
             this._streamId = ev.stream
             this._sseEverOpened = true
             this._lastUnion = null
-            this._scheduleFlush()
+            const resuming = firstSession ? [] : (dropped ?? [...this._watches]).filter((w) => this._watches.has(w))
+            dropped = null
+            for (const w of resuming) w._beginResume?.()
+            const modelGap = this._modelBusy || this._modelPending
+            this._modelBusy = false
+            this._scheduleFlush(firstSession ? null : () => {
+              if (this._sseAbort?.signal !== signal) return
+              for (const w of resuming) if (this._watches.has(w)) w._pushSentinel({ type: 'connection/resumed', gap: [null, null] })
+              if (modelGap) this._modelChanged()
+            })
+            firstSession = false
+            continue
+          }
+          if (ev?.type === 'session/ended') {
+            this._endSession(ev.sid, 'SESSION_ENDED')
             continue
           }
           if (ev?.type === 'sse/close') {
+            dropped = [...this._watches]
             if (ev.stream === this._streamId) {
               this._streamId = null
               this._lastUnion = null
             }
             continue
           }
-          // Schema deploy notification?
-          if (ev?.type === 'runtime-model' || ev?._sseEvent === 'runtime-model') {
-            if (this._resolver) {
-              this._resolver.refresh()
-                .then(() => this._fanOutSentinel({ type: 'schema/changed' }))
-                .catch(() => {})
-            }
+          if (ev?.type === 'runtime-model') {
+            this._modelNotice(ev.action)
             continue
           }
           if (debug) {
@@ -549,6 +562,7 @@ export class WatchMultiplexer {
           error: e,
           records: [],
         })
+        for (const w of this._watches) w._endResume?.()
         this._settleSubscribed()
         if (this._sseAbort?.signal === signal) {
           this._sseAbort = null
@@ -563,6 +577,34 @@ export class WatchMultiplexer {
 
   _fanOutSentinel(sentinel) {
     for (const w of this._watches) w._pushSentinel(sentinel)
+  }
+
+  /** The engine brackets a deploy or destroy with busy and idle and may send several deploy notices inside: announce once, at idle. */
+  _modelNotice(action) {
+    if (action === 'busy') { this._modelBusy = true; return }
+    if (action === 'deploy') {
+      this._modelPending = true
+      if (!this._modelBusy) this._modelChanged()
+      return
+    }
+    if (action === 'idle') {
+      this._modelBusy = false
+      if (this._modelPending) this._modelChanged()
+    }
+  }
+
+  _modelChanged() {
+    this._modelPending = false
+    this._modelDirty = true
+    if (this._modelRefreshing) return
+    this._modelRefreshing = (async () => {
+      while (this._modelDirty) {
+        this._modelDirty = false
+        try { await this._resolver?.refresh() } catch { /* the model still changed */ }
+      }
+      this._modelRefreshing = null
+      this._fanOutSentinel({ type: 'schema/changed' })
+    })()
   }
 
   async _dispatch(envelope, _firstSession) {
@@ -657,17 +699,12 @@ function shallowEq(a, b) {
 // Watch — public surface
 // ============================================================================
 
-/**
- * Live subscription handle. Returned by `client.watch()`.
- *
- * Iterate `watch.events` as many times as you like — each `for await`
- * gets a fresh iterator with its own coalescing buffer, so two
- * consumers (e.g. sibling React components) see the full stream
- * independently. `close()` drops the watch from the multiplex union
- * and closes every iterator.
- */
+/** Live subscription handle returned by `client.watch()`; each `for await` gets its own iterator. */
 export class Watch {
   constructor(mux, interest, { backpressure = 'coalesce', bufferSize = 100, signal, backfill = false, backfillLimit = 1000 } = {}) {
+    backpressure ??= 'coalesce'
+    if (backpressure !== 'coalesce' && backpressure !== 'lossless')
+      throw new TypeError(`backpressure must be 'coalesce' or 'lossless', got ${JSON.stringify(backpressure)}`)
     this._mux = mux
     this._backfill = backfill ? { limit: backfillLimit } : null
     this._lastTs = null
@@ -676,6 +713,8 @@ export class Watch {
     this._closed = false
     this._mutedRequests = new Map()  // request-id → timeoutId
     this._opts = { backpressure, bufferSize }
+    this._interestDepWarned = false
+    this._heldDropped = 0
     this._signal = signal
     this._subscribed = new Promise((resolve) => { this._markSubscribed = resolve })
     if (signal) {
@@ -694,6 +733,7 @@ export class Watch {
   add(xids) {
     if (this._closed) return
     if (!xids || !xids.length) return
+    this._warnInterestDeprecated('add')
     const next = new Set(this._interest.records ?? [])
     for (const x of xids) next.add(x)
     this._interest = { ...this._interest, records: [...next] }
@@ -703,6 +743,7 @@ export class Watch {
   remove(xids) {
     if (this._closed) return
     if (!this._interest.records) return
+    this._warnInterestDeprecated('remove')
     const set = new Set(this._interest.records)
     for (const x of xids) set.delete(x)
     this._interest = { ...this._interest, records: [...set] }
@@ -710,9 +751,21 @@ export class Watch {
   }
 
   setInterest(interest) {
+    this._warnInterestDeprecated('setInterest')
+    this._setInterest(interest)
+  }
+
+  /** `settled` runs once the engine holds the new interest (or the post failed). */
+  _setInterest(interest, settled) {
     if (this._closed) return
     this._interest = normalizeInterest(interest)
-    this._mux.notifyInterestChanged()
+    this._mux.notifyInterestChanged(settled)
+  }
+
+  _warnInterestDeprecated(what) {
+    if (this._interestDepWarned) return
+    this._interestDepWarned = true
+    console.warn(`Watch.${what} is deprecated and will be removed in 0.8 — set the full interest at creation`)
   }
 
   /**
@@ -788,18 +841,14 @@ export class Watch {
       }
       return false
     }
-    // Entity track — coalesced cache-invalidation poke. The server echoes
-    // back the client's original string verbatim, so a literal string
-    // match is sufficient — no kebab() normalization needed.
+    // the engine echoes the posted name, and normalizeInterest posts entityKey(name)
     if (envelope.type === 'entity/touched') {
       if (i.entities?.length) {
-        return i.entities.includes(envelope.entity)
+        return i.entities.includes(envelope.entity) && _pokeOpMatch(i.entityOps, envelope.operations)
       }
       return false
     }
-    // Relation track — same echo-back contract as entity/touched. The
-    // server preserves the client's original `entity<sep>label` form;
-    // literal-string match is sufficient.
+    // the engine echoes the posted name, and normalizeInterest posts relationKey(name)
     if (envelope.type === 'relation/touched') {
       if (i.relations?.length) {
         return i.relations.includes(envelope.relation)
@@ -811,7 +860,13 @@ export class Watch {
 
   _pushEvent(event) {
     if (this._closed) return
-    if (this._replaying && !event.fromBackfill) { this._replaying.push({ event }); return }
+    if (this._interest.actingSession && (event.before || event.after || event.changed)) {
+      const { before: _b, after: _a, changed: _c, ...signal } = event
+      event = signal
+    }
+    if (this._replaying && !event.fromBackfill) {
+      this._hold({ event }); return
+    }
     if (event.request && this._mutedRequests.has(event.request)) {
       // Consumed: drop the muted record entry so a second event with
       // the same request-id (rare) is not silently dropped.
@@ -824,28 +879,101 @@ export class Watch {
     for (const it of this._iterators) it.buf.push(event)
   }
 
+  /** From a reconnect until its resumed sentinel, live events are held so none reaches the consumer ahead of the sentinel or the replay. */
+  _beginResume() {
+    if (this._closed || (this._replaying && this._resuming)) return
+    if (this._replaying) { this._replaying.push({ resume: true }); return }
+    this._replaying = []
+    this._heldDropped = 0
+    this._resuming = true
+  }
+
+  /** Ends a hold no resumed sentinel will end (the watch is refused or the stream died): what it held goes out now. */
+  _endResume() {
+    if (!this._replaying) return
+    this._resuming = false
+    this._release(null, new Set())
+  }
+
   _pushSentinel(sentinel) {
     if (this._closed) return
-    if (this._replaying) { this._replaying.push({ sentinel }); return }
-    if (sentinel.type === 'connection/resumed' && this._backfill && this._lastTs && this._interest.records?.length) {
+    if (sentinel.type === 'connection/resumed' && this._resuming) {
+      this._resuming = false
+      if (this._canReplay()) this._replayGap(sentinel)
+      else this._release(sentinel, new Set())
+      return
+    }
+    if (this._replaying && sentinel.type !== 'session/ended') {
+      this._hold({ sentinel }); return
+    }
+    if (sentinel.type === 'connection/resumed' && this._canReplay()) {
+      this._replaying = []
+      this._heldDropped = 0
       this._replayGap(sentinel)
       return
     }
     for (const it of this._iterators) it.buf.push(sentinel)
   }
 
-  /** Pushes the record events missed since the last one seen, from /history, then the resumed sentinel, then the live events held meanwhile. */
+  _canReplay() {
+    return Boolean(this._backfill && this._lastTs && this._interest.records?.length)
+  }
+
+  /** Ends a hold: the resumed sentinel, then the live events held meanwhile that the replay did not already deliver. */
+  _release(sentinel, replayed) {
+    const held = this._replaying ?? []
+    this._replaying = null
+    if (this._closed) return
+    if (sentinel) {
+      const resumed = this._heldDropped ? { ...sentinel, heldDropped: this._heldDropped } : sentinel
+      for (const it of this._iterators) it.buf.push(resumed)
+    }
+    for (const h of held) {
+      if (h.resume) { if (sentinel) this._beginResume() }
+      else if (h.sentinel) this._pushSentinel(h.sentinel)
+      else if (!wasReplayed(replayed, h.event)) this._pushEvent(h.event)
+    }
+  }
+
+  _hold(entry) {
+    const held = this._replaying
+    if (held.length >= Backfill.heldLimit) {
+      const i = held.findIndex((h) => h.event)
+      if (i >= 0) { held.splice(i, 1); this._heldDropped++ }
+      else if (entry.event) { this._heldDropped++; return }
+    }
+    held.push(entry)
+  }
+
+  /** Pushes the record events missed since the last one seen, from /history, then the resumed sentinel, then the live events held meanwhile. One budget covers the whole replay — a stuck /history read never freezes the watch longer. */
   async _replayGap(sentinel) {
-    this._replaying = []
+    const replayed = new Set()
     try {
       const from = this._lastTs
-      const between = [from, new Date().toISOString()]
+      const between = [from, new Date(Date.now() + BACKFILL_SKEW_MS).toISOString()]
       const records = this._interest.records
       const rows = []
+      const deadline = Date.now() + Backfill.pageMs
       for (let i = 0; i < records.length; i += 8) {
-        const pages = await Promise.allSettled(records.slice(i, i + 8).map((recordXid) =>
-          this._mux._client.history.events({ between, track: 'entity', recordXid, limit: this._backfill.limit })))
-        for (const p of pages) if (p.status === 'fulfilled') rows.push(...(p.value ?? []))
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        const batch = records.slice(i, i + 8).map((recordXid) =>
+          this._mux._client.history.events({ between, track: 'entity', recordXid, limit: this._backfill.limit })
+            .then((page) => { rows.push(...(page ?? [])) }, () => {}))
+        let budgetTimer
+        try {
+          await Promise.race([
+            Promise.all(batch),
+            new Promise((r) => { budgetTimer = setTimeout(r, remaining) }),
+          ])
+        } finally {
+          clearTimeout(budgetTimer)
+        }
+      }
+      for (const row of rows) {
+        const xid = row['record-xid'] ?? row.recordXid
+        if (row.txid) replayed.add(`${xid}::t:${row.txid}`)
+        if (row.ts) replayed.add(`${xid}::s:${row.ts}`)
       }
       for (const ev of foldHistory(rows, new Set(records), from)) {
         if (_opMatch(this._interest.ops, ev.type)) {
@@ -854,36 +982,53 @@ export class Watch {
         }
       }
     } catch { /* history unavailable: the sentinel still says there was a gap */ }
-    const held = this._replaying
-    this._replaying = null
-    if (this._closed) return
-    for (const it of this._iterators) it.buf.push(sentinel)
-    for (const h of held) h.sentinel ? this._pushSentinel(h.sentinel) : this._pushEvent(h.event)
+    this._release(sentinel, replayed)
   }
 }
 
-/** Folds attribute-level /history rows into one record event per (record, op) after `from`, marked fromBackfill. */
+const BACKFILL_SKEW_MS = 60 * 60 * 1000
+
+/** Watch-backfill knobs: one budget for the whole replay (a stuck /history never freezes the watch longer) and the cap on events held while it runs. */
+export const Backfill = { pageMs: 30000, heldLimit: 1000 }
+
+function wasReplayed(replayed, ev) {
+  if (!ev.record || !replayed.size) return false
+  return (ev.txid && replayed.has(`${ev.record}::t:${ev.txid}`)) || replayed.has(`${ev.record}::s:${ev.ts}`)
+}
+
+/** Folds attribute-level /history rows, oldest first, into one record event per (record, op) after `from`, marked fromBackfill; the latest write supplies the values and provenance. */
 export function foldHistory(rows, records, from) {
+  const order = (r) => r.seq ?? 0
+  const sorted = [...(rows ?? [])].reverse().sort((a, b) =>
+    (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : order(a) - order(b)))
   const byKey = new Map()
-  for (const row of rows ?? []) {
-    const xid = row.recordXid ?? row['record-xid']
+  for (const row of sorted) {
+    const xid = row['record-xid'] ?? row.recordXid
     if (!xid || !records.has(xid) || !(row.ts > from)) continue
     const type = `record/${row.op === 'change' ? 'update' : row.op}`
     const key = `${xid}::${type}`
     let ev = byKey.get(key)
     if (!ev) {
-      ev = { type, record: xid, ts: row.ts, txid: row.txid, actor: row.actorXid ?? row['actor-xid'],
-             request: row.requestId ?? row['request-id'], scope: row.scopeXid ?? row['scope-xid'],
-             after: {}, fromBackfill: true }
+      ev = { type, record: xid, after: {}, fromBackfill: true }
       byKey.set(key, ev)
     }
-    const attr = row.attributeXid ?? row['attribute-xid']
+    Object.assign(ev, {
+      ts: row.ts, txid: row.txid,
+      actor: wire(row, 'actor', 'actor-xid', 'actorXid'),
+      request: wire(row, 'request', 'request-id', 'requestId'),
+      scope: wire(row, 'scope', 'scope-xid', 'scopeXid'),
+    })
+    const attr = row['attribute-xid'] ?? row.attributeXid
     if (attr && attr !== '__delete__') ev.after[attr] = row.value
-    if (row.ts > ev.ts) ev.ts = row.ts
   }
   const out = [...byKey.values()].sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0))
   for (const ev of out) if (ev.type === 'record/delete') delete ev.after
   return out
+}
+
+function wire(row, ...keys) {
+  for (const k of keys) if (k in row) return row[k]
+  return undefined
 }
 
 function _opMatch(ops, type) {
@@ -892,7 +1037,44 @@ function _opMatch(ops, type) {
   return ops.includes(op)
 }
 
+// A poke names the operations it folded; absent (older engine) cannot narrow, so it matches.
+function _pokeOpMatch(want, got) {
+  if (!want?.length || !Array.isArray(got) || !got.length) return true
+  const wanted = want.flatMap((o) => (o === 'change' ? ['insert', 'update'] : [o]))
+  return got.some((o) => wanted.includes(o))
+}
+
+const INTEREST_KEYS = new Set(['records', 'actingSession', 'relations', 'relationXids', 'ops', 'entities', 'entityOps'])
+
+const REFUSED_NAME_CODES = new Set(['UNKNOWN_ENTITY', 'ENTITY_NOT_READABLE', 'UNKNOWN_RELATION', 'RELATION_NOT_READABLE', 'INVALID_RELATION_NAME'])
+
+/** True when an engine refusal names an entity or relation this interest holds. */
+function namesRefused(interest, e) {
+  if (e.relation == null && e.entity != null && interest.entities?.includes(e.entity)) return true
+  return (interest.relations ?? []).some((r) => {
+    if (r === e.relation) return true
+    const [entity, label] = r.split('.')
+    return entity === e.entity && (e.relation == null || label === e.relation)
+  })
+}
+
+/** The engine's own entity-name form, so every spelling posts and matches as one name. */
+export function entityKey(name) {
+  return String(name).replace(/[\s_\-.$[\]{}#]+/g, '_').toLowerCase()
+}
+
+/** `entity.label` in the engine's form; a name the engine cannot split is left for it to refuse. */
+export function relationKey(name) {
+  const [, entity, label] = String(name).trim().match(/^(.*?)\s*(?:->|\.|\s-\s|-)\s*(.+)$/) ?? []
+  return entity ? `${entityKey(entity)}.${entityKey(label)}` : name
+}
+
 function normalizeInterest(interest) {
+  for (const k of Object.keys(interest ?? {})) {
+    if (!INTEREST_KEYS.has(k)) {
+      throw new WatchError(`unknown interest key "${k}"; known: ${[...INTEREST_KEYS].join(', ')}`, 'INVALID_INTEREST', { key: k })
+    }
+  }
   const out = {}
   if (interest?.records) {
     if (!Array.isArray(interest.records)) {
@@ -900,6 +1082,7 @@ function normalizeInterest(interest) {
     }
     out.records = [...new Set(interest.records)]
   }
+  if (interest?.actingSession) out.actingSession = String(interest.actingSession)
   // relations: relation NAMES ("Movie.actors") for the relation track.
   // Goes on the wire as {type:"relation", relations:[...]} and matches
   // server-emitted relation/touched events.
@@ -907,7 +1090,7 @@ function normalizeInterest(interest) {
     if (!Array.isArray(interest.relations)) {
       throw new WatchError('interest.relations must be an array', 'INVALID_INTEREST')
     }
-    out.relations = [...new Set(interest.relations)]
+    out.relations = [...new Set(interest.relations.map(relationKey))]
   }
   // relationXids: relation XIDS used LOCALLY by the data-track matcher
   // for relation/link / relation/unlink envelopes. NOT on the wire —
@@ -929,12 +1112,19 @@ function normalizeInterest(interest) {
     if (!Array.isArray(interest.entities)) {
       throw new WatchError('interest.entities must be an array', 'INVALID_INTEREST')
     }
-    out.entities = [...new Set(interest.entities)]
+    out.entities = [...new Set(interest.entities.map(entityKey))]
+  }
+  if (interest?.entityOps) {
+    if (!Array.isArray(interest.entityOps)) {
+      throw new WatchError('interest.entityOps must be an array', 'INVALID_INTEREST')
+    }
+    out.entityOps = [...new Set(interest.entityOps)]
   }
   if (!out.records?.length
       && !out.relations?.length
       && !out.relationXids?.length
-      && !out.entities?.length) {
+      && !out.entities?.length
+      && !out.actingSession) {
     throw new WatchError(
       'watch() requires at least one of: interest.records, interest.entities, interest.relations, interest.relationXids',
       'EMPTY_INTEREST'
@@ -947,38 +1137,46 @@ function normalizeInterest(interest) {
 // SchemaWatch — separate stream of deploy events
 // ============================================================================
 
-/**
- * Explicit schema-deploy stream. Yields `{ type: 'schema/changed', schema }`
- * each time a deploy lands. Most apps don't need this — events from
- * `watch()` are already resolved against the live schema.
- */
+/** Stream of `{ type: 'schema/changed' }`, one per deploy or destroy. */
 export class SchemaWatch {
   constructor(mux) {
     this._mux = mux
     this._closed = false
     this._buf = new CoalesceBuffer({ mode: 'lossless', size: 32 })
-    this._unsub = (sentinel) => {
-      if (sentinel.type === 'schema/changed') this._buf.push(sentinel)
-    }
-    mux._fanOutSinks = mux._fanOutSinks ?? new Set()
-    mux._fanOutSinks.add(this._unsub)
+    this.interest = {}
+    this._subscribed = new Promise((resolve) => { this._markSubscribed = resolve })
+    mux.register(this)
   }
+
+  get closed() { return this._closed }
+
+  /** Resolves once the engine streams model notices to this client. */
+  subscribed() { return this._subscribed }
 
   close() {
     if (this._closed) return
     this._closed = true
+    this._markSubscribed()
     this._buf.close()
-    const sinks = this._mux._fanOutSinks
-    if (sinks) sinks.delete(this._unsub)
+    this._mux.unregister(this)
   }
 
   get events() {
     const self = this
     return {
       [Symbol.asyncIterator]() {
-        return { async next() { return self._buf.next() } }
+        return {
+          async next() { return self._buf.next() },
+          async return() { self.close(); return { done: true } },
+        }
       },
     }
+  }
+
+  _matches() { return false }
+  _pushEvent() {}
+  _pushSentinel(sentinel) {
+    if (!this._closed && sentinel.type === 'schema/changed') this._buf.push(sentinel)
   }
 }
 

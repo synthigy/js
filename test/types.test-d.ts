@@ -10,7 +10,7 @@
 import {
   connect, disconnect, getClient,
   search, sync, watch, sqlTemplate, op as opBuilders,
-  delete as del,
+  delete as del, typedOp, decodeOperationResult,
 } from '../src/index.js'
 import type {
   SynthigyClient, RecordEvent, RelationEvent, LoginStore, PendingLogin, Operation,
@@ -118,6 +118,16 @@ function rejectedContract(ev: sdk.WatchSentinel) {
 }
 void rejectedContract
 
+// a session that ended, or lost records, says so with the engine's code
+function sessionContract(ev: sdk.WatchSentinel) {
+  if (ev.type === 'session/ended' || ev.type === 'records/unreadable') {
+    ev.sid satisfies string
+    ev.code satisfies string
+    ev.records satisfies string[]
+  }
+}
+void sessionContract
+
 // sync/stack carry one record OR a list (bulk import), on the client, the
 // module-level mirrors and the batch op builders alike.
 async function bulkWriteContract(c: SynthigyClient) {
@@ -129,6 +139,23 @@ async function bulkWriteContract(c: SynthigyClient) {
   opBuilders.stack('movie', { xid: 'a' }, true) satisfies Operation
 }
 void bulkWriteContract
+
+// ── ops as data: keyed exec and execOp type through the generic ──────────────
+async function keyedExecContract(c: SynthigyClient) {
+  const rows = typedOp<{ xid: string }[]>(opBuilders.search('movie', undefined, {}), 'search')
+  const one  = typedOp<{ xid: string } | null>(opBuilders.get('movie', { xid: 'x' }, {}), 'get')
+  const w    = typedOp<{ count: number }>(opBuilders.stack('movie', { title: 'A' }), 'raw')
+  const r = await c.exec({ rows, one, w, raw: opBuilders.search('movie', undefined, {}) })
+  r.rows satisfies { xid: string }[] | sdk.SynthigyError
+  r.one satisfies { xid: string } | null | sdk.SynthigyError
+  r.w satisfies { count: number } | sdk.SynthigyError
+  r.raw satisfies import('../src/index.js').OperationResult
+  const out = await c.execOp(rows)
+  out satisfies { xid: string }[]
+  await c.exec({ rows }, { throwOnError: true })
+  decodeOperationResult({ ok: true, data: null }, 'get') satisfies unknown
+}
+void keyedExecContract
 
 // ── files contract ─────────────────────────────────────────────────────────
 async function filesContract(c: SynthigyClient) {
@@ -178,3 +205,37 @@ async function filesContract(c: SynthigyClient) {
   await c.files.put(42, 'x')
 }
 void filesContract
+
+// ── sessions, history rows, live-query options ────────────────────────────
+// @ts-expect-error createSession was removed: a session comes from the login
+client.createSession('U')
+// @ts-expect-error the bare verb went with it
+void sdk.createSession
+
+async function historyContract(c: SynthigyClient) {
+  const [e] = await c.history.events({ recordXid: 'X' })
+  e['record-xid'] satisfies string | undefined
+  e['attribute-xid'] satisfies string | undefined
+  e.actor satisfies string | null
+  e.request satisfies string | null
+  e.seq satisfies number
+  // @ts-expect-error the camelCase names were never on the wire
+  void e.recordXid
+}
+void historyContract
+
+async function liveContract(c: SynthigyClient) {
+  const q = c.watchQuery('movie', {}, ['xid'], { entityOps: ['insert', 'update'] })
+  await q.ready()
+  c.watch({ records: ['X'], entities: ['movie'], entityOps: ['insert'], relationXids: ['R'] })
+  const s = c.watchSchema()
+  await s.subscribed()
+  s.closed satisfies boolean
+  q.closed satisfies boolean
+  // @ts-expect-error a live query re-reads on every change: no backpressure to set
+  c.watchQuery('movie', {}, ['xid'], { backpressure: 'lossless' })
+  c.watchSqlTemplate("SELECT 1", {}, { entities: ["movie"] }).closed satisfies boolean
+  // @ts-expect-error an unknown interest key is refused
+  c.watch({ records: ['X'], operations: ['update'] })
+}
+void liveContract

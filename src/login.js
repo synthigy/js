@@ -220,6 +220,7 @@ export function createLoginApi(client, { SynthigyError }) {
         user: {
           xid: claims.xid ?? null,
           name: claims.sub ?? null,
+          sid: decodeJwtPayload(tokens.access_token)?.sid ?? claims.sid ?? null,
           // Granted scopes live in the token response; the id_token carries
           // them only when the IdP chose to mirror them.
           scopes: String(tokens.scope ?? claims.scope ?? '').split(' ').filter(Boolean),

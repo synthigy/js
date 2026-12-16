@@ -20,7 +20,7 @@
 
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { createClient, eq, in_, like, newXid, op, SynthigyError } from '../src/index.js'
+import { createClient, eq, in_, like, newXid, op, typedOp, SynthigyError } from '../src/index.js'
 
 const ENDPOINT = process.env.SYNTHIGY_ENDPOINT || 'http://localhost:7887'
 const CLIENT_ID = process.env.SYNTHIGY_CLIENT_ID
@@ -35,6 +35,7 @@ const TS = Date.now()
 const PREFIX_WC = `__sdk_test_wc_${TS}__`   // write cycle
 const PREFIX_MR = `__sdk_test_mr_${TS}__`   // multi-record
 const PREFIX_WT = `__sdk_test_wt_${TS}__`   // watch contract
+const PREFIX_KX = `__sdk_test_kx_${TS}__`   // keyed exec
 
 describe('integration', { skip }, () => {
   let client
@@ -517,7 +518,7 @@ describe('integration', { skip }, () => {
 
     it('a real write emits a shaped record/update matching the delta contract', async () => {
       const ac = new AbortController()
-      const w = client.watch({ records: [xid], operations: ['update'] }, { signal: ac.signal })
+      const w = client.watch({ records: [xid], ops: ['update'] }, { signal: ac.signal })
 
       // Collect the first record/update, with a hard timeout so a broken wire
       // fails loudly instead of hanging.
@@ -624,7 +625,7 @@ describe('onboard (live)', { skip: skipOnboard }, () => {
     const xid = newXid()
     await client.sync('User', {
       xid, name: username, active: false,
-      ...(group ? { owner_group: { xid: group } } : {}),
+      ...(group ? { owner_groups: [{ xid: group }] } : {}),
     })
     created.push(xid)
     return { xid }
@@ -664,6 +665,32 @@ describe('onboard (live)', { skip: skipOnboard }, () => {
 //
 // Needs a client holding Dataset Developer (`dataset:deploy` + `dataset:delete`)
 // and a modeler export to deploy. The export's bytes go over the wire untouched.
+
+describe('keyed exec (live)', { skip }, () => {
+  it('write, read-your-write, sql-template and a failing op in one request; key order is write order', async () => {
+    const client = createClient({ endpoint: ENDPOINT, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET })
+    const xid = newXid()
+    const name = `${PREFIX_KX}a`
+    try {
+      const r = await client.exec({
+        first:  typedOp(op.stack('User', { xid, name: `${PREFIX_KX}first`, type: 'PERSON', active: true }), 'raw'),
+        second: typedOp(op.stack('User', { xid, name }), 'raw'),
+        read:   typedOp(op.get('User', { xid }, { xid: null, name: null }), 'get'),
+        count:  typedOp(op.sqlTemplate('SELECT count(*) AS n FROM {user} WHERE name = ?', [name]), 'list'),
+        bad:    typedOp(op.search('definitely_not_an_entity', {}, { xid: null }), 'search'),
+      })
+      assert.deepEqual(r.first, { count: 1 })
+      assert.equal(r.read.name, name, 'the second write ran after the first, and the read saw it')
+      assert.equal(Number(r.count[0].n), 1)
+      assert.ok(r.bad instanceof SynthigyError, 'a failed op is a value in its slot')
+      await assert.rejects(
+        () => client.exec({ bad: typedOp(op.search('definitely_not_an_entity', {}, { xid: null }), 'search') }, { throwOnError: true }),
+        SynthigyError)
+    } finally {
+      await client.delete('User', { xid }).catch(() => {})
+    }
+  })
+})
 
 const DEPLOY_EXPORT = process.env.SYNTHIGY_DEPLOY_EXPORT
 

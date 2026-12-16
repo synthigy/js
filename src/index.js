@@ -3,7 +3,7 @@
  *
  * Thin, zero-dependency client for Synthigy's /data endpoint.
  * Handles service-identity token acquisition (client credentials) and
- * user impersonation via `acting_as`.
+ * acting as a user through a session (`acting_sid`).
  *
  * `client.login` covers the OAuth2 authorization-code + PKCE exchange for a
  * server-side (confidential) app; sessions and routing stay yours.
@@ -30,7 +30,7 @@
  *   name: null,
  *   email: null,
  *   roles: rel({ name: null })
- * }, { actingAs: req.session.userEuuid })
+ * }, { actingSession: req.session.sid })
  * ```
  */
 
@@ -348,6 +348,7 @@ function _normalizeDescriptor(arg) {
                               'EMPTY_RECORDS')
     }
     const out = { records: new Set(arg.records) }
+    if (arg.acting_sid) out.sid = String(arg.acting_sid)
     if (arg.operations !== undefined) {
       if (!Array.isArray(arg.operations)) {
         throw new SynthigyError('operations must be an array of vocab strings',
@@ -376,7 +377,7 @@ function _descriptorKey(descriptor) {
   const operations = descriptor.operations
     ? [...descriptor.operations].sort()
     : null
-  return JSON.stringify({ records, operations })
+  return JSON.stringify({ records, operations, sid: descriptor.sid ?? null })
 }
 
 // ============================================================================
@@ -391,17 +392,15 @@ class TokenManager {
     this._scope = scope
     this._fetch = fetchImpl ?? globalThis.fetch.bind(globalThis)
     this._tokens = new Map()  // audience -> { token, expiresAt }
+    this._inflight = new Map() // audience -> Promise<token>; parallel first calls share one request
   }
 
   async getToken(audience) {
+    return _cachedToken(this, audience, () => this._mint(audience))
+  }
+
+  async _mint(audience) {
     const key = audience || ''
-
-    // Return cached token if still valid (with 30s buffer)
-    const cached = this._tokens.get(key)
-    if (cached && Date.now() < cached.expiresAt - 30000) {
-      return cached.token
-    }
-
     const params = new URLSearchParams({
       grant_type: 'client_credentials',
       client_id: this._clientId,
@@ -429,7 +428,21 @@ class TokenManager {
   /** Drop every cached token — the next getToken() call refetches. */
   clear() {
     this._tokens.clear()
+    this._inflight.clear()
   }
+}
+
+/** A cached token while it has 30 s left, else one shared request per audience. */
+function _cachedToken(src, audience, mint) {
+  const key = audience || ''
+  const cached = src._tokens.get(key)
+  if (cached && Date.now() < cached.expiresAt - 30000) return cached.token
+  let p = src._inflight.get(key)
+  if (!p) {
+    p = mint().finally(() => { if (src._inflight.get(key) === p) src._inflight.delete(key) })
+    src._inflight.set(key, p)
+  }
+  return p
 }
 
 /** RFC 6749 §5.2 / RFC 8707 refusals with their own code; any other refusal is UNAUTHORIZED. */
@@ -482,6 +495,7 @@ class SupervisedIO {
     this._pending = new Map()   // request id -> deliver(msg|null)
     this._nextId = 0
     this._tokens = new Map()    // audience -> { token, expiresAt }
+    this._inflight = new Map()
     this._buffer = ''
     this._readerStarted = false
     this._writeGuarded = false
@@ -580,12 +594,11 @@ class SupervisedIO {
   // TokenManager's own discipline — extended process-wide (one cache) since
   // every SupervisedTokenSource in a process shares one supervising parent.
   async getToken(audience) {
-    const key = audience || ''
-    const cached = this._tokens.get(key)
-    if (cached && Date.now() < cached.expiresAt - 30000) {
-      return cached.token
-    }
+    return _cachedToken(this, audience, () => this._askToken(audience))
+  }
 
+  async _askToken(audience) {
+    const key = audience || ''
     const params = audience ? { audience } : {}
     const msg = await this._ask('auth.token', params, SUPERVISED_TIMEOUT_MS)
 
@@ -614,6 +627,7 @@ class SupervisedIO {
 
   clear() {
     this._tokens.clear()
+    this._inflight.clear()
   }
 }
 
@@ -674,7 +688,12 @@ const ERROR_CATEGORIES = {
   CLIENT_NOT_FOUND:           'auth',
   CLIENT_INACTIVE:            'auth',
   PUBLIC_CLIENT_FORBIDDEN:    'auth',
-  NOT_TRUSTED:                'auth',
+  SESSION_NOT_FOUND:          'auth',
+  SESSION_INACTIVE:           'auth',
+  SESSION_CLIENT_MISMATCH:    'auth',
+  RECORD_NOT_READABLE:        'auth',
+  USER_TOKEN_FORBIDDEN:       'auth',
+  TARGET_FORBIDDEN:           'auth',
   USER_NOT_FOUND:             'auth',
   USER_INACTIVE:              'auth',
   PROVISION_FORBIDDEN:        'auth',
@@ -775,6 +794,7 @@ const ERROR_CATEGORIES = {
   FOLDER_CYCLE:               'conflict',
   INVALID_NAME:               'validation',
   INVALID_ACCESS:             'validation',
+  UNKNOWN_GRANTEE:            'validation',
   INVALID_PATH:               'validation',
   INVALID_SETTINGS:           'validation',
   INVALID_QUERY:              'validation',
@@ -959,6 +979,21 @@ function _generateRequestId() {
   return Buffer.from(buf).toString('base64url')
 }
 
+/** A fetch rejection as NETWORK_ERROR; the caller's own abort and SynthigyErrors pass through. A timed-out call may have run, so only it is not retryable. */
+// failures before the request left: a retry cannot repeat a write
+const _NOT_SENT = new Set(['ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT'])
+
+function _transportError(e, callerSignal) {
+  const timedOut = e?.name === 'TimeoutError'
+  if (e instanceof SynthigyError || (!timedOut && callerSignal?.aborted)) return e
+  const cause = e?.cause?.code ?? e?.cause?.message ?? e?.message
+  const err = new SynthigyError(
+    timedOut ? 'The request timed out' : `The connection failed${cause ? ` (${cause})` : ''}`,
+    'NETWORK_ERROR', undefined, { retryable: !timedOut && _NOT_SENT.has(e?.cause?.code) })
+  err.cause = e
+  return err
+}
+
 /**
  * Build a SynthigyError from a server-returned error object.
  * @internal
@@ -1053,8 +1088,8 @@ class SynthigyClient {
     }
     this._endpoint = endpoint.replace(/\/$/, '')
     this._dataUrl = `${this._endpoint}/data`
-    if (config.actingAs !== undefined) {
-      throw new SynthigyError('actingAs is a per-call option: the client runs as itself and a call acts as a user only when it passes { actingAs }',
+    if (config.actingSession !== undefined) {
+      throw new SynthigyError('actingSession is a per-call option: the client runs as itself and a call acts as a user only when it passes { actingSession }',
         'CONFIG_ERROR')
     }
     this._defaultKeyFormat = config.keyFormat ?? null
@@ -1123,6 +1158,7 @@ class SynthigyClient {
     this._dataSubs     = new Map()    // key → descriptor (records, ops)
     this._modelSubs    = new Set()    // 'deployed-model' | 'runtime-model'
     this._entitySubs   = new Set()    // entity names — entity track union
+    this._entityOps    = null         // operations the entity track is narrowed to; null = all
     this._relationSubs = new Set()    // 'entity.label' strings — relation track union
 
     // Eagerly construct the multiplexer when keepAlive is on so its
@@ -1150,18 +1186,20 @@ class SynthigyClient {
    * header and logs include it via request-completed events, so callers
    * can correlate client logs with server logs.
    */
-  async _fetchAuth(url, fetchOpts = {}, { applyTimeout = true, requestId } = {}) {
-    const attempt = async () => {
-      const token = await this._getToken()
-      const headers = { ...fetchOpts.headers }
-      if (token) headers['Authorization'] = `Bearer ${token}`
-      if (!headers['X-Request-Id'] && !headers['x-request-id']) {
-        headers['X-Request-Id'] = requestId ?? _generateRequestId()
-      }
-      const opts = { ...fetchOpts, headers }
-      if (applyTimeout && this._timeout && !opts.signal) opts.signal = AbortSignal.timeout(this._timeout)
-      return this._fetch(url, opts)
+  async _attempt(url, fetchOpts, applyTimeout, requestId) {
+    const token = await this._getToken()
+    const headers = { ...fetchOpts.headers }
+    if (token) headers['Authorization'] = `Bearer ${token}`
+    if (!headers['X-Request-Id'] && !headers['x-request-id']) {
+      headers['X-Request-Id'] = requestId ?? _generateRequestId()
     }
+    const opts = { ...fetchOpts, headers }
+    if (applyTimeout && this._timeout && !opts.signal) opts.signal = AbortSignal.timeout(this._timeout)
+    return this._fetch(url, opts)
+  }
+
+  async _fetchAuth(url, fetchOpts = {}, { applyTimeout = true, requestId } = {}) {
+    const attempt = () => this._attempt(url, fetchOpts, applyTimeout, requestId).catch((e) => { throw _transportError(e, fetchOpts.signal) })
 
     let resp = await attempt()
     if (resp.status === 401 && this._tokenManager) {
@@ -1243,7 +1281,7 @@ class SynthigyClient {
    * `connect({fetchFn})`.
    *
    * Pure transport: takes a body, attaches auth, POSTs to `/data`. Does not
-   * modify the body — add `acting_as` at the buffer level if needed.
+   * modify the body — add `acting_sid` at the buffer level if needed.
    *
    * @returns {(body: object) => Promise<{results: Array}>} FetchFn
    *
@@ -1252,7 +1290,7 @@ class SynthigyClient {
    * const buffer = await connect({
    *   fetchFn: client.fetchFn(),
    *   entities: ["user", "user-role"],
-   *   actingAs: req.session.userEuuid,
+   *   actingSession: req.session.sid,
    * })
    * ```
    */
@@ -1301,14 +1339,15 @@ class SynthigyClient {
    *
    * @param {Array<Object>} operations - Array of operation objects
    * @param {Object} [opts] - Options
-   * @param {string} [opts.actingAs] - User EUUID to act on behalf of
+   * @param {string} [opts.actingSession] - Session id (`sid`) to act through
    * @param {'kebab'|'snake'|'camel'} [opts.keyFormat] - Response key-case override
    * @returns {Promise<Array>} Array of results
    */
   async exec(operations, opts) {
+    if (!Array.isArray(operations)) return this._execKeyed(operations, opts)
     const body = { operations }
-    const actingAs = opts?.actingAs
-    if (actingAs) body.acting_as = actingAs
+    const actingSession = opts?.actingSession
+    if (actingSession) body.acting_sid = actingSession
     const keyFormat = opts?.keyFormat ?? this._defaultKeyFormat
     if (keyFormat) body.key_format = keyFormat
 
@@ -1323,6 +1362,34 @@ class SynthigyClient {
       }
     }
     return results
+  }
+
+  // Run one op-builder value and return its decoded result; throws SynthigyError on failure.
+  async execOp(t, opts) {
+    const [r] = await this.exec([t.operation], opts)
+    const v = decodeOperationResult(r, t.unwrap)
+    if (v instanceof SynthigyError) throw v
+    return v
+  }
+
+  // Keyed exec: { alias: opBuilder } → { alias: result }, ONE request, key order
+  // preserved (the engine runs writes in list order). A failed op decodes to a
+  // SynthigyError value in its slot; `throwOnError` makes the first failure throw.
+  async _execKeyed(map, opts) {
+    const entries = Object.entries(map)
+    for (const [k] of entries)
+      if (/^(0|[1-9]\d*)$/.test(k)) throw new TypeError(`exec alias '${k}' is integer-like: JS reorders such keys ahead of the rest, so write order would not hold`)
+    const results = await this.exec(entries.map(([, v]) => v.operation ?? v), opts)
+    const out = {}
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i]
+      const decoded = v && typeof v === 'object' && 'unwrap' in v
+        ? decodeOperationResult(results?.[i], v.unwrap)
+        : results?.[i]
+      if (opts?.throwOnError && decoded instanceof SynthigyError) throw decoded
+      out[k] = decoded
+    }
+    return out
   }
 
   // --------------------------------------------------------------------------
@@ -1372,7 +1439,7 @@ class SynthigyClient {
    * @param {Object} [opts] - Options
    * @param {'search'|'get'|'slice'|'purge'|'claim'} [opts.op='search'] - Document
    *        verb for bare-body sources (and the unwrap: `get` → one record)
-   * @param {string} [opts.actingAs] - Per-call impersonation
+   * @param {string} [opts.actingSession] - Session id (`sid`) to act through
    * @param {'kebab'|'snake'|'camel'} [opts.keyFormat] - Response key case
    * @returns {Promise<Array>} Query result rows
    *
@@ -1392,9 +1459,9 @@ class SynthigyClient {
    * ```js
    * // get by unique key
    * const user = await client.query(`
-   *   xid = ?xid:string
-   *   name
-   *   active
+   *   user (xid = ?xid:string)
+   *     name
+   *     active
    * `, { xid }, { op: 'get' })
    * ```
    */
@@ -1417,7 +1484,7 @@ class SynthigyClient {
    * @param {string} entity - Entity name
    * @param {Object} args - Query arguments (must match exactly one record)
    * @param {Object} selection - Attributes and relations to return
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Object|null>} Entity record or null
    */
   async get(entity, args, selection, opts) {
@@ -1436,7 +1503,7 @@ class SynthigyClient {
    *
    * @param {string} template - SQL with {entity.field} and {entity->rel} placeholders
    * @param {Array} [params] - Query parameters for ? placeholders
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Array>} Query results
    *
    * @example
@@ -1468,7 +1535,7 @@ class SynthigyClient {
    * @param {Object} [opts] - Options
    * @param {boolean} [opts.raw] - Return flat array instead of composing into a forest
    * @param {string} [opts.childrenKey='_children'] - Key for nested children
-   * @param {string} [opts.actingAs] - User to act as
+   * @param {string} [opts.actingSession] - User to act as
    * @returns {Promise<Array>} Forest of composed trees (or flat array if raw: true)
    */
   async searchTree(entity, on, args, selection, opts) {
@@ -1495,7 +1562,7 @@ class SynthigyClient {
    * @param {Object} [opts] - Options
    * @param {boolean} [opts.raw] - Return flat array instead of composing into a tree
    * @param {string} [opts.childrenKey='_children'] - Key for nested children
-   * @param {string} [opts.actingAs] - User to act as
+   * @param {string} [opts.actingSession] - User to act as
    * @returns {Promise<Object|null>} Composed tree rooted at `root`, or null if not found (or flat array if raw: true)
    */
   async getTree(entity, root, on, selection, opts) {
@@ -1521,7 +1588,7 @@ class SynthigyClient {
    *
    * @param {string} entity - Entity name
    * @param {Object} data - Entity data
-   * @param {Object} [opts] - Options ({ actingAs, returning })
+   * @param {Object} [opts] - Options ({ actingSession, returning })
    * @returns {Promise<Object>} `{ count }`, or the synced entity when returning
    */
   async sync(entity, data, opts) {
@@ -1537,7 +1604,7 @@ class SynthigyClient {
    *
    * @param {string} entity - Entity name
    * @param {Object} data - Entity data
-   * @param {Object} [opts] - Options ({ actingAs, returning })
+   * @param {Object} [opts] - Options ({ actingSession, returning })
    * @returns {Promise<Object>} `{ count }`, or the stacked entity when returning
    */
   async stack(entity, data, opts) {
@@ -1553,7 +1620,7 @@ class SynthigyClient {
    * @param {string} entity - Entity name
    * @param {Object} args - Filter to identify the entity (e.g. { xid: '...' })
    * @param {Object} [selection] - Which relations to slice (omit = all)
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Record<string, boolean>>} Map of relation-name → success
    */
   async slice(entity, args, selection, opts) {
@@ -1569,7 +1636,7 @@ class SynthigyClient {
    *
    * @param {string} entity - Entity name
    * @param {Object} data - Entity identifier
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<boolean>} true on success
    */
   async delete(entity, data, opts) {
@@ -1584,7 +1651,7 @@ class SynthigyClient {
    * @param {string} entity - Entity name
    * @param {Object} args - Filter for records to purge
    * @param {Object} [selection] - Fields to return for each purged record
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Object>} Purged records
    */
   async purge(entity, args, selection, opts) {
@@ -1601,7 +1668,7 @@ class SynthigyClient {
    * @param {string} entity - Entity name (needs a Lock attribute)
    * @param {Object} args - Filter; `_limit` is required
    * @param {Object} [selection] - Fields to return for each claimed record
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Object[]>} Claimed records
    */
   async claim(entity, args, selection, opts) {
@@ -1618,7 +1685,7 @@ class SynthigyClient {
    * @param {string} entity - Entity name
    * @param {string[]} xids - Records to keep
    * @param {Object} [selection] - Fields to return (default xid)
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Object[]>} Records still held
    */
   async renew(entity, xids, selection, opts) {
@@ -1631,7 +1698,7 @@ class SynthigyClient {
    *
    * @param {string} entity - Entity name
    * @param {string[]|Object} data - xids, or a unique-key map
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<number>} Records released
    */
   async release(entity, data, opts) {
@@ -1661,11 +1728,14 @@ class SynthigyClient {
     const items = []
     for (const descriptor of this._dataSubs.values()) {
       const item = { type: 'data', records: [...descriptor.records].sort() }
+      if (descriptor.sid) item.acting_sid = descriptor.sid
       if (descriptor.operations) item.operations = [...descriptor.operations].sort()
       items.push(item)
     }
     if (this._entitySubs.size) {
-      items.push({ type: 'entity', entities: [...this._entitySubs].sort() })
+      const item = { type: 'entity', entities: [...this._entitySubs].sort() }
+      if (this._entityOps) item.operations = [...this._entityOps].sort()
+      items.push(item)
     }
     if (this._relationSubs.size) {
       items.push({ type: 'relation', relations: [...this._relationSubs].sort() })
@@ -1778,20 +1848,6 @@ class SynthigyClient {
   }
 
   /**
-   * Unsubscribe from model deploy notifications.
-   *
-   * @param {Object} [opts]
-   * @param {boolean} [opts.raw=false] - Unsubscribe from raw deployed-model
-   *        instead of runtime-model.
-   * @returns {Promise<{ok:boolean}>}
-   */
-  async _unsubscribeModel(opts) {
-    const t = opts?.raw ? 'deployed-model' : 'runtime-model'
-    if (!this._modelSubs.delete(t)) return { ok: true }
-    return this._flushSubscriptions()
-  }
-
-  /**
    * Replace the entire subscription set in one call — full-set semantics
    * matching the wire contract. Each `data` item must carry a
    * non-empty `records` array of xid strings. Existing local state is
@@ -1817,12 +1873,14 @@ class SynthigyClient {
     this._dataSubs.clear()
     this._modelSubs.clear()
     this._entitySubs.clear()
+    this._entityOps = null
     this._relationSubs.clear()
     for (const item of items) {
       const t = item.type ?? 'data'
       if (t === 'data') {
         const normalized = _normalizeDescriptor({
           records: item.records,
+          ...(item.acting_sid ? { acting_sid: item.acting_sid } : {}),
           ...(item.operations !== undefined ? { operations: item.operations } : {}),
         })
         const key = item.key ?? _descriptorKey(normalized)
@@ -1832,6 +1890,7 @@ class SynthigyClient {
           throw new SynthigyError(`entity subscription requires entities array`, 'INVALID_SUBSCRIPTION')
         }
         for (const e of item.entities) this._entitySubs.add(e)
+        if (item.operations) this._entityOps = item.operations
       } else if (t === 'relation') {
         if (!Array.isArray(item.relations)) {
           throw new SynthigyError(`relation subscription requires relations array`, 'INVALID_SUBSCRIPTION')
@@ -1855,6 +1914,7 @@ class SynthigyClient {
     this._dataSubs.clear()
     this._modelSubs.clear()
     this._entitySubs.clear()
+    this._entityOps = null
     this._relationSubs.clear()
     return this._flushSubscriptions()
   }
@@ -1887,7 +1947,7 @@ class SynthigyClient {
    *
    * @param {{records?: string[], relations?: string[],
    *          ops?: Array<'insert'|'update'|'delete'|'link'|'unlink'>}} interest
-   * @param {{backpressure?: 'coalesce'|'lossless'|'sliding',
+   * @param {{backpressure?: 'coalesce'|'lossless',
    *          bufferSize?: number,
    *          signal?: AbortSignal}} [opts]
    * @returns {Watch}
@@ -1954,7 +2014,7 @@ class SynthigyClient {
    * @param {Object} [opts]
    * @param {string[]} opts.entities - entity names the SQL reads from (REQUIRED)
    * @param {string[]} [opts.records] - extra record xids to watch (for update refresh)
-   * @param {Object} [opts.searchOpts] - forwarded to sqlTemplate (actingAs, etc.)
+   * @param {Object} [opts.searchOpts] - forwarded to sqlTemplate (actingSession, etc.)
    * @returns {SqlTemplateWatch}
    */
   watchSqlTemplate(template, params, opts) {
@@ -2169,7 +2229,7 @@ class SynthigyClient {
    *
    * Server returns this as a transit-encoded JSON string.
    *
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Object|string>} Full ERD model
    */
   async deployedModel(opts) {
@@ -2179,10 +2239,10 @@ class SynthigyClient {
   }
 
   /**
-   * Who a call runs as, after `actingAs`: xid, name, active, superuser, roles,
-   * groups, and `client` ({ id, trusted }) — trusted means it may act as users.
+   * Who a call runs as, after `actingSession`: xid, name, active, superuser, roles,
+   * groups, and `client` ({ id, may_act }) — may_act means it may act through sessions.
    *
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Object>}
    */
   async whoami(opts) {
@@ -2196,7 +2256,7 @@ class SynthigyClient {
    * contents verbatim — the server decodes it. Requires `dataset:deploy`.
    *
    * @param {string} exportContents - Contents of a `<Dataset>@<version>.json` export
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<{deployed: boolean, version: string, dataset: string}>}
    */
   async deploy(exportContents, opts) {
@@ -2210,7 +2270,7 @@ class SynthigyClient {
    * `dataset:delete`. Idempotent — a dataset that is already gone is not an error.
    *
    * @param {string} datasetXid - The dataset xid (`deploy()` returns it)
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<boolean>}
    */
   async destroy(datasetXid, opts) {
@@ -2235,7 +2295,7 @@ class SynthigyClient {
    *
    * Server returns this as a transit-encoded JSON string.
    *
-   * @param {Object} [opts] - Options ({ actingAs })
+   * @param {Object} [opts] - Options ({ actingSession })
    * @returns {Promise<Object|string>} Runtime ERD model
    */
   async runtimeModel(opts) {
@@ -2274,8 +2334,8 @@ class SynthigyClient {
   }
 
   /** @private */
-  async _filesFetch(path, fetchOpts = {}, { bytes = false, actingAs } = {}) {
-    if (actingAs) fetchOpts = { ...fetchOpts, headers: { ...fetchOpts.headers, 'X-Acting-As': actingAs } }
+  async _filesFetch(path, fetchOpts = {}, { bytes = false, actingSession } = {}) {
+    if (actingSession) fetchOpts = { ...fetchOpts, headers: { ...fetchOpts.headers, 'X-Acting-Session': actingSession } }
     const kf = this._defaultKeyFormat
     const cased = kf && kf !== 'snake' ? `${path.includes('?') ? '&' : '?'}key_format=${kf}` : ''
     const resp = await this._fetchAuth(`${this._endpoint}/files${path}${cased}`, fetchOpts, { applyTimeout: !bytes })
@@ -2341,7 +2401,7 @@ class SynthigyClient {
         const resp = await self._filesFetch(path, {
           method,
           ...(payload !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }),
-        }, { actingAs: opts.actingAs })
+        }, { actingSession: opts.actingSession })
         return resp.status === 204 ? undefined : resp.json()
       }
       const read = async (resp, as) => {
@@ -2356,7 +2416,7 @@ class SynthigyClient {
       }
       const xidAt = async (ref, opts = {}) => {
         if (!isPath(ref)) return xidOf(ref)
-        const file = await self.files.info(ref, { actingAs: opts.actingAs })
+        const file = await self.files.info(ref, { actingSession: opts.actingSession })
         if (!file) throw new SynthigyError(`No such file: ${ref}`, 'FILE_NOT_FOUND', undefined, { status: 404 })
         return file.xid
       }
@@ -2379,7 +2439,7 @@ class SynthigyClient {
           const resp = await self._filesFetch(path, {
             method, signal: opts.signal, ...rest,
             headers: { ...headers, ...(expected && { 'If-Match': `"${expected}"` }) },
-          }, { bytes: true, actingAs: opts.actingAs })
+          }, { bytes: true, actingSession: opts.actingSession })
           return resp.json()
         },
 
@@ -2397,7 +2457,7 @@ class SynthigyClient {
           const path = opts.version === undefined
             ? fileAt(ref)
             : `/${encodeURIComponent(await xidAt(ref, opts))}/versions/${encodeURIComponent(opts.version?.id ?? opts.version)}`
-          const resp = await self._filesFetch(path, { method: 'GET', headers, signal: opts.signal }, { bytes: true, actingAs: opts.actingAs })
+          const resp = await self._filesFetch(path, { method: 'GET', headers, signal: opts.signal }, { bytes: true, actingSession: opts.actingSession })
           if (resp.status === 304) return null
           return read(resp, opts.as)
         },
@@ -2414,14 +2474,14 @@ class SynthigyClient {
             signal: opts.signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ files: files.map(fileRef), folders: folders.map(folderRef) }),
-          }, { bytes: true, actingAs: opts.actingAs })
+          }, { bytes: true, actingSession: opts.actingSession })
           return read(resp, opts.as)
         },
 
         /** The file, or null when it is not there or you cannot see it. */
         async info(ref, opts = {}) {
           try {
-            return await (await self._filesFetch(fileAt(ref, '/info'), { method: 'GET' }, { actingAs: opts.actingAs })).json()
+            return await (await self._filesFetch(fileAt(ref, '/info'), { method: 'GET' }, { actingSession: opts.actingSession })).json()
           } catch (err) {
             if (err instanceof SynthigyError && (err.code === 'FILE_NOT_FOUND' || err.code === 'FOLDER_NOT_FOUND')) return null
             throw err
@@ -2434,7 +2494,7 @@ class SynthigyClient {
          */
         async list(folder, opts = {}) {
           const page = { q: opts.q, limit: opts.limit, offset: opts.offset }
-          const as = { actingAs: opts.actingAs }
+          const as = { actingSession: opts.actingSession }
           const files = async (params) => (await (await self._filesFetch(query(params), { method: 'GET' }, as)).json()).files
           if (folder === undefined) return { files: await files(page), folders: [] }
           if (folder === null) return { files: await files({ ...page, folderless: 'true' }), folders: [] }
@@ -2454,12 +2514,12 @@ class SynthigyClient {
          */
         async search(q, opts = {}) {
           const params = { q, folder: opts.folder === undefined ? undefined : folderRef(opts.folder), limit: opts.limit, offset: opts.offset }
-          return (await self._filesFetch(`/search${query(params)}`, { method: 'GET', signal: opts.signal }, { actingAs: opts.actingAs })).json()
+          return (await self._filesFetch(`/search${query(params)}`, { method: 'GET', signal: opts.signal }, { actingSession: opts.actingSession })).json()
         },
 
         /** Delete a file, or an empty folder (a path ending in / or the folder itself). */
         async delete(ref, opts = {}) {
-          await self._filesFetch(isFolder(ref) ? folderAt(ref) : fileAt(ref), { method: 'DELETE' }, { actingAs: opts.actingAs })
+          await self._filesFetch(isFolder(ref) ? folderAt(ref) : fileAt(ref), { method: 'DELETE' }, { actingSession: opts.actingSession })
         },
 
         /**
@@ -2513,19 +2573,19 @@ class SynthigyClient {
 
         /** Who holds read, write and delete on a folder. */
         async access(folder, opts = {}) {
-          return (await self._filesFetch(folderAt(folder, '/access'), { method: 'GET' }, { actingAs: opts.actingAs })).json()
+          return (await self._filesFetch(folderAt(folder, '/access'), { method: 'GET' }, { actingSession: opts.actingSession })).json()
         },
 
         /** The kept versions (the last ten), newest first. */
         async versions(ref, opts = {}) {
-          return (await (await self._filesFetch(`/${encodeURIComponent(await xidAt(ref, opts))}/versions`, { method: 'GET' }, { actingAs: opts.actingAs })).json()).versions
+          return (await (await self._filesFetch(`/${encodeURIComponent(await xidAt(ref, opts))}/versions`, { method: 'GET' }, { actingSession: opts.actingSession })).json()).versions
         },
 
         /** Make a kept version current again; the bytes are not copied. */
         async restore(ref, version, opts = {}) {
           const id = version?.id ?? version
           return (await self._filesFetch(`/${encodeURIComponent(await xidAt(ref, opts))}/versions/${encodeURIComponent(id)}/restore`,
-            { method: 'POST' }, { actingAs: opts.actingAs })).json()
+            { method: 'POST' }, { actingSession: opts.actingSession })).json()
         },
 
         /**
@@ -2553,7 +2613,7 @@ class SynthigyClient {
 
         /** Browser: download with your token and get a blob: URL for <img> or <iframe>; call revoke when done. */
         async objectUrl(ref, opts = {}) {
-          const blob = await self.files.download(ref, { as: 'blob', signal: opts.signal, actingAs: opts.actingAs })
+          const blob = await self.files.download(ref, { as: 'blob', signal: opts.signal, actingSession: opts.actingSession })
           const url = URL.createObjectURL(blob)
           return { url, revoke: () => URL.revokeObjectURL(url) }
         },
@@ -2569,7 +2629,7 @@ class SynthigyClient {
             const v = typeof request?.headers?.get === 'function' ? request.headers.get(k) : request?.headers?.[k]
             if (v) headers[k] = v
           }
-          if (opts.actingAs) headers['X-Acting-As'] = opts.actingAs
+          if (opts.actingSession) headers['X-Acting-Session'] = opts.actingSession
           const path = fileAt(ref)
           const url = `${self._endpoint}/files${path}${opts.inline ? `${path.includes('?') ? '&' : '?'}disposition=inline` : ''}`
           const resp = await self._fetchAuth(url, { method: request?.method === 'HEAD' ? 'HEAD' : 'GET', headers },
@@ -2657,11 +2717,12 @@ class SynthigyClient {
         },
 
         /**
-         * Events strictly after cursor timestamp T, oldest-first.
+         * Events strictly after the cursor timestamp or the seq, oldest-first; page by passing the last row's seq.
          */
         async since(opts) {
           return self._historyPost('since', {
             ...(opts?.cursor !== undefined && { cursor: opts.cursor }),
+            ...(opts?.seq !== undefined && { seq: opts.seq }),
             ...(opts?.tenant !== undefined && { tenant: opts.tenant }),
             ...(opts?.limit !== undefined && { limit: opts.limit }),
             ...(opts?.track !== undefined && { track: opts.track }),
@@ -2813,6 +2874,7 @@ class SynthigyClient {
           // callers. listen() exposes the channel-shaped event verbatim
           // — for Option B that means the full delta envelope.
           const { _sseEvent, _sseId, ...payload } = event
+          if (payload.type === undefined && _sseEvent && _sseEvent !== 'message') payload.type = _sseEvent
           yield payload
         }
       } catch (e) {
@@ -2894,6 +2956,25 @@ export const op = {
   destroy:      (datasetXid)             => ({ op: 'delete', entity: 'dataset', data: { xid: datasetXid } }),
 }
 
+// A generated op as a value: the wire operation plus how its result slot decodes.
+export function typedOp(operation, unwrap = 'raw') {
+  return { operation, unwrap }
+}
+
+// Decode one /data result slot — a failed op decodes to a SynthigyError value;
+// `get` yields a record or null, `slice` a relation→boolean map, list-shaped verbs
+// rows, `raw` the data as-is.
+export function decodeOperationResult(r, unwrap = 'raw') {
+  if (!r?.ok) {
+    const e = r?.error ?? {}
+    return _errorFromServer({ ...e, message: e.message || 'operation failed', code: e.code || 'OPERATION_FAILED' }, undefined, r?._requestId)
+  }
+  if (unwrap === 'get') return r.data ?? null
+  if (unwrap === 'slice') return r.data ?? {}
+  if (unwrap === 'raw') return r.data
+  return r.data ?? []
+}
+
 // ============================================================================
 // Factory
 // ============================================================================
@@ -2920,7 +3001,7 @@ export const op = {
  *
  * // Per-request user context
  * const users = await client.search('iam/user', {}, { name: null },
- *   { actingAs: req.session.userEuuid })
+ *   { actingSession: req.session.sid })
  *
  * // Static token (testing, scripts)
  * const client = createClient({
@@ -2939,7 +3020,7 @@ export function createClient(config = {}) {
 //
 // THE INVARIANT: one process, one client, one backend. A service connects to
 // Synthigy as exactly ONE OAuth client — identity is multiplexed per-call with
-// `opts.actingAs`, never a second `connect`. `connect` installs a module-wide
+// `opts.actingSession`, never a second `connect`. `connect` installs a module-wide
 // default and the bare verbs below (search, sync, watch, …) operate on it, so
 // callers never thread a client.
 //

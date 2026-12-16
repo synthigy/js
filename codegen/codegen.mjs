@@ -276,9 +276,14 @@ const schema  = JSON.parse(fs.readFileSync(schemaPath, 'utf8'))
 // node_modules is correct only for one install layout. Inside this repo the
 // relative path is still what works, since there is no package to resolve.
 const sdkRoot = path.join(here, '..')
+const realPath = (p) => {
+  const rest = []
+  while (!fs.existsSync(p)) { rest.unshift(path.basename(p)); p = path.dirname(p) }
+  return path.join(fs.realpathSync(p), ...rest)
+}
 const sdkSrc  = sdkRoot.includes(`${path.sep}node_modules${path.sep}`)
   ? '@synthigy/sdk'
-  : path.relative(outDir, path.join(sdkRoot, 'src')) + '/index.js'
+  : path.relative(realPath(outDir), realPath(path.join(sdkRoot, 'src'))) + '/index.js'
 const ent     = (n) => schema.entities[n] ?? {}
 const visited = new Set()
 
@@ -356,7 +361,7 @@ for (const n of allEntities) entityByPascal[entityPascal(n)] = n
 
 // namespace registry: NS(pascal) → { writeEntity(snake|null), typeAliases[], readMethods[] }
 const nsMap = {}
-const nsOf = (NS) => (nsMap[NS] ??= { writeEntity: entityByPascal[NS] ?? null, typeAliases: [], readMethods: [] })
+const nsOf = (NS) => (nsMap[NS] ??= { writeEntity: entityByPascal[NS] ?? null, typeAliases: [], readMethods: [], opMethods: [] })
 
 // Layer 1 — seed a base namespace for every entity (write methods emitted below).
 for (const n of allEntities) nsOf(entityPascal(n))
@@ -396,6 +401,8 @@ for (const op of ir.operations) {
   const pPass       = op.params?.length ? `params ?? {}` : '{}'
   const ret         = `Promise<${resultType(op.op, Type)}>`
   const methodName  = camel(op.name)
+  if (methodName === 'op')
+    throw new Error(`op "${op.name}": the name "op" is reserved (${NS}.op holds the op builders) — rename the op`)
 
   genOps.push({ op, Type })
   if (ParamsT) g.typeAliases.push(`export type ${ParamsT} = {\n${pb}\n}`)
@@ -406,9 +413,14 @@ for (const op of ir.operations) {
   const jsdoc = op.description
     ? `  /**\n${op.description.split('\n').map(l => `   * ${l.replace(/\*\//g, '* /')}`).join('\n')}\n   */\n`
     : ''
+  // Ops as data: every generated read gets a sibling builder on `NS.op` — the
+  // raw wire op plus its decode — and the method runs it through execOp.
+  g.opMethods.push(isSql
+    ? `  ${methodName}: (${pb ? `params${allOptional ? '?' : ''}: ${ParamsT}` : ''}) => typedOp<${Type}[]>(op.sqlTemplate(${xsqlLiteral(op.source)}, ${pPass}), 'list')`
+    : `  ${methodName}: (${pb ? `params${allOptional ? '?' : ''}: ${ParamsT}` : ''}) => typedOp<${resultType(op.op, Type)}>(op.query(${xsqlLiteral(`@${op.op} ${op.name}\n` + op.source)}, ${pPass}, ${JSON.stringify(op.op)}), ${JSON.stringify(op.op)})`)
   g.readMethods.push(jsdoc + (isSql
-    ? `  ${methodName}(${pArg}): Promise<${Type}[]> {\n    return _client.sqlTemplate<${Type}>(${xsqlLiteral(op.source)}, ${pPass}, opts)\n  }`
-    : `  ${methodName}(${pArg}): ${ret} {\n    return _client.query<${Type}>(${xsqlLiteral(`@${op.op} ${op.name}\n` + op.source)}, ${pPass}, { op: ${JSON.stringify(op.op)}, ...opts })\n  }`))
+    ? `  ${methodName}(${pArg}): Promise<${Type}[]> {\n    return _client.execOp(${NS}.op.${methodName}(${pb ? pPass : ''}), opts)\n  }`
+    : `  ${methodName}(${pArg}): ${ret} {\n    return _client.execOp(${NS}.op.${methodName}(${pb ? pPass : ''}), opts)\n  }`))
   if (op.watch) g.readMethods.push(isSql
     ? `  watch${pascal(methodName)}(${pArg}): SqlTemplateWatch<${Type}> {\n    return _client.watchSqlTemplate<${Type}>(${xsqlLiteral(op.source)}, ${pPass}, { entities: ${JSON.stringify(Array.isArray(op.watch) ? op.watch : [])}, searchOpts: opts })\n  }`
     : `  watch${pascal(methodName)}(${pArg}): QueryWatch<${Type}> {\n    return _client.watchQuery.xsql<${Type}>(${xsqlLiteral(`@${op.op} ${op.name}\n` + op.source)}, ${pPass}, { entity: ${JSON.stringify(op.entity)}, op: ${JSON.stringify(op.op)}, searchOpts: opts })\n  }`)
@@ -455,11 +467,14 @@ for (const b of batches) {
   const ops = members.map(({ op }) => op.op === 'sql-template'
     ? `    op.sqlTemplate(${xsqlLiteral(op.source)}, p),`
     : `    op.query(${xsqlLiteral(`@${op.op} ${op.name}\n` + op.source)}, p, ${JSON.stringify(op.op)}),`)
-  const res = members.map((m, i) => `    ${JSON.stringify(key(m))}: _batchResult(r[${i}], ${JSON.stringify(m.op.op)}) as ${B}Batch[${JSON.stringify(key(m))}],`)
+  const res = members.map((m, i) => `    ${JSON.stringify(key(m))}: decodeOperationResult(r[${i}], ${JSON.stringify(m.op.op)}) as ${B}Batch[${JSON.stringify(key(m))}],`)
   lines.push(`/**
  * Batch: ${b.members.join(' + ')} — ONE request. Results are keyed by member; a
  * failed member is a SynthigyError value in its slot, not a throw. Params are one
  * object shared by every member.
+ *
+ * @deprecated prefer the op builders + keyed exec: the members share one
+ * typed request with per-op params.
  */
 export async function ${fn}(${pb ? `params${allOpt ? '?' : ''}: ${B}BatchParams, ` : ''}opts?: ExecOpts): Promise<${B}Batch> {
   const p = ${pb ? 'params ?? {}' : '{}'}
@@ -472,10 +487,6 @@ ${res.join('\n')}
 }`)
   batchChunks.push(lines.join('\n\n'))
 }
-if (batchChunks.length) batchChunks.unshift(`function _batchResult(r: OperationResult, verb: string): unknown {
-  if (!r?.ok) return new SynthigyError(r?.error?.message ?? 'operation failed', r?.error?.code ?? 'OPERATION_FAILED', r?.error?.details, r?.error)
-  return verb === 'get' ? (r.data ?? null) : verb === 'slice' ? (r.data ?? {}) : (r.data ?? [])
-}`)
 
 // Emit one chunk per namespace: projection types + the object (reads + writes).
 const nsChunks = []
@@ -489,12 +500,19 @@ for (const NS of Object.keys(nsMap).sort()) {
   const retT = `O extends { returning: true } ? Echo<D> : WriteCount`
   const gen  = `D extends ${NS}Write | ${NS}Write[], O extends WriteOpts | undefined = undefined`
   const wd   = `${writeData} as Record<string,unknown> | Record<string,unknown>[]`
+  const wop = (m) => `op.${m}(${JSON.stringify(we)}, ${wd}, opts?.returning === true)`
   const writeMethods = (flags.writes && we) ? [
-    `  sync<${gen}>(data: D, opts?: O): Promise<${retT}> {\n    return _client.sync<${retT}>(${JSON.stringify(we)}, ${wd}, opts)\n  }`,
-    `  stack<${gen}>(data: D, opts?: O): Promise<${retT}> {\n    return _client.stack<${retT}>(${JSON.stringify(we)}, ${wd}, opts)\n  }`,
-    `  delete(xid: string, opts?: ExecOpts): Promise<unknown> {\n    return _client.delete(${JSON.stringify(we)}, { xid }, opts)\n  }`,
+    `  sync<${gen}>(data: D, opts?: O): Promise<${retT}> {\n    return _client.execOp(${NS}.op.sync(data, opts), opts)\n  }`,
+    `  stack<${gen}>(data: D, opts?: O): Promise<${retT}> {\n    return _client.execOp(${NS}.op.stack(data, opts), opts)\n  }`,
+    `  delete(xid: string, opts?: ExecOpts): Promise<unknown> {\n    return _client.execOp(${NS}.op['delete'](xid), opts)\n  }`,
   ] : []
-  const methods = [...g.readMethods, ...writeMethods]
+  const writeOpMethods = (flags.writes && we) ? [
+    `  sync: <${gen}>(data: D, opts?: O) => typedOp<${retT}>(${wop('sync')}, 'raw')`,
+    `  stack: <${gen}>(data: D, opts?: O) => typedOp<${retT}>(${wop('stack')}, 'raw')`,
+    `  'delete': (xid: string) => typedOp<unknown>(op.delete(${JSON.stringify(we)}, { xid }), 'raw')`,
+  ] : []
+  const opBlock = [...g.opMethods, ...writeOpMethods].map(s => '  ' + s).join(',\n')
+  const methods = [...g.readMethods, ...writeMethods, `  op: {\n${opBlock}\n  }`]
   nsChunks.push([
     ...g.typeAliases,
     // entity-backed namespaces: `Movie` is also the read row type. Facades (Dashboard) value-only.
@@ -542,8 +560,8 @@ const aliasImports = allEntities.flatMap(n =>
 ).join(', ')
 const inputNames = xsqlPaths.map(p => path.basename(p)).join(', ')
 const OPS_HDR_COMMENT = `// AUTO-GENERATED from ${inputNames}. Do not edit.\n`
-const OPS_HDR_CODE = `import type { SynthigyClient, ClientConfig, ExecOpts, WriteOpts, QueryWatch, SqlTemplateWatch${batchChunks.length ? ', OperationResult' : ''} } from "${sdkSrc}"
-import { connect${batchChunks.length ? ', op, SynthigyError' : ''} } from "${sdkSrc}"
+const OPS_HDR_CODE = `import type { SynthigyClient, ClientConfig, ExecOpts, WriteOpts, QueryWatch, SqlTemplateWatch, TypedOp${batchChunks.length ? ', SynthigyError' : ''} } from "${sdkSrc}"
+import { connect, op, typedOp${batchChunks.length ? ', decodeOperationResult' : ''} } from "${sdkSrc}"
 import type { ${aliasImports} } from "./schema.js"
 
 /** What a write answers by default — writes are silent unless \`returning\`. */

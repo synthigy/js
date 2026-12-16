@@ -1,6 +1,6 @@
 {
   "name": "@synthigy/sdk",
-  "version": "0.5.1",
+  "version": "0.7.0",
   "description": "Zero-dependency client for Synthigy's /data endpoint",
   "author": "Robert Geršak",
   "license": "MIT",
@@ -38,6 +38,7 @@
     "pretest:live": "npm run typecheck",
     "test:live": "node --test test/integration.test.js",
     "test:files": "node --test test/files.live.test.js",
+    "test:e2e": "node --test --test-concurrency=1 test/e2e/*.live.test.js",
     "codegen": "node codegen/codegen.mjs"
   },
   "keywords": [

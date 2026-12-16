@@ -63,10 +63,11 @@ Run it with `synthigy exec -- node hello.ts`.
   a single SSE per client. `watchQuery` for a live result set,
   `watchSqlTemplate` for live analytics, `watch` for raw record events.
 
-- **`actingAs` per call.** Every read and write can run as a specific user, with
-  IAM / RBAC / row-level security enforced *server-side*; `whoami({ actingAs })`
-  shows who a call runs as — roles, superuser, whether this client may act as
-  users. Tokens never have to
+- **`actingSession` per call.** Every read and write can run through a user's
+  session id (`sid`), with IAM / RBAC / row-level security enforced *server-side*;
+  `whoami({ actingSession })` shows who a call runs as — roles, superuser, whether
+  this client may act (`client.may_act`). `login.complete()` returns the `sid`.
+  Tokens never have to
   reach the browser. `client.login` runs the OIDC authorization-code + PKCE
   exchange for your BFF and leaves sessions to you; `createBrowserLogin` does
   the same for a browser app, as a public client with silent renew and tokens
@@ -153,6 +154,20 @@ synthigy exec -- node app.ts
 `synthigy exec` gives your program the server address and the app's identity (Node 23+ runs `.ts` directly; set `"type": "module"` in `package.json`).
 Without it, pass them yourself: `configure({ endpoint, clientId, clientSecret })`.
 
+**Several ops, one request.** Every generated method has a builder on `.op`; pass them to `exec` as a map:
+
+```ts
+const r = await client().exec({
+  rated: Movie.op.stack(ratings),      // writes run in key order
+  list:  Movie.op.list({ since: 2000 }),   // the read sees the writes above
+  stats: Dashboard.op.stats(),
+})
+r.list   // MovieList[] | SynthigyError
+```
+
+A failed op is a `SynthigyError` in its slot; the rest still run. Pass `{ throwOnError: true }` to throw the first
+failure instead. Each write commits on its own; this is not a transaction.
+
 **After you edit a query**, run step 6 again. As long as the `.xsql` files are
 unchanged it works offline from `xsql/ops.ir.json`; after an edit it needs the
 server, and it never generates from outdated results. In CI:
@@ -190,8 +205,8 @@ SYNTHIGY_FILES_TEST_ENDPOINT=http://localhost:7887 \
 ```
 
 The live files suite needs client-credentials clients whose service users
-hold File Admin, File User and File Reader, plus a trusted File Admin client (BFF)
-that acts as the others. `npm test` never runs it.
+hold File Admin, File User and File Reader, plus a SUPERUSER client (BFF)
+that seeds sessions and acts through them. `npm test` never runs it.
 
 ## License
 

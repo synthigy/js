@@ -86,6 +86,23 @@ describe('supervised stdio auth', () => {
     assert.equal(result.token, 'supervised-token-abc')
   })
 
+  it('parallel asks share one auth.token request', async () => {
+    const child = spawnChild(`
+import { createClient } from './src/index.js'
+const client = createClient({ endpoint: 'http://unused.invalid' })
+const tokens = await Promise.all(Array.from({ length: 5 }, () => client.token()))
+process.stderr.write(JSON.stringify({ ok: true, tokens }) + '\\n')
+`)
+    const frame = await readFrame(child)
+    await new Promise((r) => setTimeout(r, 100))
+    writeLine(child, JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { token: 'one', expires_in: 300 } }))
+    const result = await readResult(child)
+    const extra = await Promise.race([nextLine(child.stdoutLines), new Promise((r) => setTimeout(() => r(null), 100))])
+    await finish(child)
+    assert.equal(extra, null, 'only one auth.token frame')
+    assert.deepEqual(result.tokens, Array(5).fill('one'))
+  })
+
   it('exits on its own once the work is done, with the parent still attached', async () => {
     const child = spawnChild(CHILD_ASK_ONCE)
     const frame = await readFrame(child)

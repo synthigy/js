@@ -8,12 +8,13 @@
  *   SYNTHIGY_FILES_TEST_ADMIN_ID   SYNTHIGY_FILES_TEST_ADMIN_SECRET
  *   SYNTHIGY_FILES_TEST_USER_ID    SYNTHIGY_FILES_TEST_USER_SECRET
  *   SYNTHIGY_FILES_TEST_READER_ID  SYNTHIGY_FILES_TEST_READER_SECRET
- *   SYNTHIGY_FILES_TEST_BFF_ID     SYNTHIGY_FILES_TEST_BFF_SECRET  (trusted, File Admin)
+ *   SYNTHIGY_FILES_TEST_BFF_ID     SYNTHIGY_FILES_TEST_BFF_SECRET  (SUPERUSER: it seeds the sessions)
  */
 
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createClient, SynthigyError } from '../src/index.js'
+import { seedSession } from './support/live.js'
 
 const env = process.env
 const ENDPOINT = env.SYNTHIGY_FILES_TEST_ENDPOINT
@@ -188,18 +189,32 @@ describe('files live', { skip }, () => {
     })
   })
 
-  describe('4b. a trusted client acting as the user and the reader', () => {
-    it('X-Acting-As narrows the call to that user', async () => {
+  describe('4b. a client acting through the user\'s and the reader\'s sessions', () => {
+    it('X-Acting-Session narrows the call to the session\'s user', async () => {
+      const role = async (name) => (await bff.search('User Role', { name: { _eq: name } }, ['xid']))[0].xid
+      const person = async (name, roleName) => (await bff.sync('User', {
+        name: `${name}-${RUN}`, active: true, type: 'PERSON', roles: [{ xid: await role(roleName) }],
+      }, { returning: true }))
+      const personUser = await person('acting-user', 'File User')
+      const personReader = await person('acting-reader', 'File Reader')
+      const userXid = personUser.xid, readerXid = personReader.xid
+      for (const access of ['write', 'read', 'delete']) await admin.files.share(top, access, { users: [userXid] })
+      await admin.files.share(top, 'read', { users: [readerXid] })
+      await new Promise((r) => setTimeout(r, 6000))
+      const userSid = await seedSession(bff, userXid)
+      const readerSid = await seedSession(bff, readerXid)
       assert.equal((await bff.files.info(loose.xid))?.xid, loose.xid, 'as itself (File Admin) it sees the loose file')
-      assert.equal(await bff.files.info(loose.xid, { actingAs: readerXid }), null)
-      assert.deepEqual(await bytesOf(await bff.files.download(bin.xid, { actingAs: readerXid })), BIN)
-      await rejectsCode(bff.files.put(`${top}bff-r-${RUN}.bin`, BIN, { actingAs: readerXid }), 'FORBIDDEN', 'iam')
-      const mine = await bff.files.put(`${top}bff-u-${RUN}.bin`, BIN, { actingAs: userXid })
+      assert.equal(await bff.files.info(loose.xid, { actingSession: readerSid }), null)
+      assert.deepEqual(await bytesOf(await bff.files.download(bin.xid, { actingSession: readerSid })), BIN)
+      await rejectsCode(bff.files.put(`${top}bff-r-${RUN}.bin`, BIN, { actingSession: readerSid }), 'FORBIDDEN', 'iam')
+      const mine = await bff.files.put(`${top}bff-u-${RUN}.bin`, BIN, { actingSession: userSid })
       assert.equal(mine.uploaded_by?.xid ?? mine.uploadedBy?.xid, userXid)
-      assert.ok((await bff.files.list(top, { actingAs: readerXid })).files.some((f) => f.xid === mine.xid))
-      await bff.files.delete(mine, { actingAs: userXid })
+      assert.ok((await bff.files.list(top, { actingSession: readerSid })).files.some((f) => f.xid === mine.xid))
+      await bff.files.delete(mine, { actingSession: userSid })
       assert.equal(await bff.files.info(mine.xid), null)
-      await rejectsCode(admin.files.info(bin.xid, { actingAs: readerXid }), 'NOT_TRUSTED')
+      await rejectsCode(admin.files.info(bin.xid, { actingSession: readerSid }), 'SESSION_CLIENT_MISMATCH')
+      await bff.delete('User', { xid: userXid })
+      await bff.delete('User', { xid: readerXid })
     })
   })
 
