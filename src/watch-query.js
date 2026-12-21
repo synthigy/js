@@ -1,82 +1,10 @@
-/**
- * Live query + aggregate primitives — pure compositions on `client.watch()`.
- *
- * Architecture:
- *
- *   1. Run the query / aggregate once to snapshot.
- *   2. Derive interest:
- *        - record-xids from the snapshot — top-level row xids AND xids of
- *          any nested records reached via the selection (so a record/update
- *          on a nested row, e.g. `movie.movie_ratings[i].value`, triggers
- *          a refresh of the parent query).
- *        - relation-xids that could expand the result set (all relations
- *          on the queried entity).
- *   3. Open a single `client.watch({records, relations})` covering both.
- *      This fuses onto the client's shared SSE + setSubscriptions POST.
- *   4. On any event in the watch set, coalesced re-run of the query
- *      (or aggregate). Diff against last result, emit added/removed/
- *      changed (or 'aggregate/changed' with new value).
- *   5. After each refresh, sync the watch's record set so newly-added
- *      members are watched and dropped members stop being watched.
- *
- * Zero new wire ops. Zero server-side state. SDK is in full control.
- *
- * Trade-off — re-runs the query on each event window: simplest and
- * always correct. (A local predicate check against the event's `after`
- * map could skip the HTTP for entity-scalar predicates; not currently
- * done.)
- *
- * Cost coalescing — events arriving within REFRESH_COALESCE_MS collapse
- * to one refresh. A burst of 100 events still produces at most a few
- * refreshes (each takes one /data round-trip).
- */
+/** `client.watchQuery()` and `client.watchSqlTemplate()`: live result sets built on `client.watch()`. */
 
-import { getMultiplexer, WatchError } from './watch.js'
+import { CoalesceBuffer, WatchError } from './watch.js'
 
 const REFRESH_COALESCE_MS = 50
-
-// ============================================================================
-// EventBuffer — unbounded async queue feeding the public iterator
-// ============================================================================
-
-class EventBuffer {
-  constructor() {
-    this._queue = []
-    this._waiters = []
-    this._closed = false
-  }
-  push(ev) {
-    if (this._closed) return
-    if (this._waiters.length) {
-      this._waiters.shift()({ value: ev, done: false })
-    } else {
-      this._queue.push(ev)
-    }
-  }
-  close() {
-    this._closed = true
-    while (this._waiters.length) this._waiters.shift()({ done: true })
-  }
-  iterator() {
-    const buf = this
-    return {
-      next() {
-        if (buf._queue.length) {
-          return Promise.resolve({ value: buf._queue.shift(), done: false })
-        }
-        if (buf._closed) return Promise.resolve({ done: true })
-        return new Promise((resolve) => buf._waiters.push(resolve))
-      },
-      return() {
-        return Promise.resolve({ done: true })
-      },
-    }
-  }
-}
-
-// ============================================================================
-// Row utilities — diff + equality (JSON-based)
-// ============================================================================
+// unread events kept; past it comes one `paused` and the rest wait for list()/value
+const EVENTS_KEPT = 1000
 
 function rowKey(r) { return r?.xid ?? r?.euuid ?? null }
 
@@ -127,29 +55,23 @@ function diffRow(before, after) {
   return { changed, beforeMap, afterMap }
 }
 
-// ============================================================================
-// LiveWatchEngine — snapshot, subscribe, refresh; the variants supply hooks
-// ============================================================================
-
 class LiveWatchEngine {
   constructor(client, hooks, opts = {}) {
     this._client = client
     this._hooks = hooks
     this._opts = opts
     this._data = null                  // last run() result
-    this._buf = new EventBuffer()
+    this._buf = new CoalesceBuffer({ mode: 'lossless', size: EVENTS_KEPT })
     this._watch = null
     this._closed = false
     this._coalesceTimer = null
     this._refreshInflight = false
     this._refreshAgain = false
-    // Capture bootstrap failure without re-throwing — un-awaited _readyPromise
-    // used to surface as an unhandled rejection, forcing BFFs to install a
-    // process-wide AbortError swallow. ready() throws on demand instead.
+    // a bootstrap failure is kept, not thrown: an un-awaited rejection would crash the host; ready() rethrows it
     this._readyError = null
     this._readyPromise = this._bootstrap().catch((e) => {
       this._readyError = e
-      this._buf.push({ type: 'subscription/rejected',
+      this._emit({ type: 'subscription/rejected',
         reason: e?.message ?? 'bootstrap failed', error: e, records: [] })
     })
     // Honor opts.signal so callers can cancel the watch via AbortController.
@@ -163,21 +85,16 @@ class LiveWatchEngine {
   get watch() { return this._watch }
 
   async _bootstrap() {
-    // 1. Optional variant warm-up (e.g. the schema resolver).
-    if (this._hooks.prepare) await this._hooks.prepare()
-    if (this._closed) return
-    // 2. Snapshot.
+    // 1. Snapshot.
     const data = await this._hooks.run()
     if (this._closed) return
     this._data = data
     this._hooks.onSnapshot(data)
-    // 3. Open the underlying watch over the variant's derived interest —
-    //    it fuses onto the client's shared SSE + setSubscriptions POST.
+    // 2. Open the underlying watch over the variant's derived interest.
     this._watch = this._client.watch(this._hooks.interest(data))
-    // 4. Drain underlying watch events → trigger refresh.
+    // 3. Drain underlying watch events → trigger refresh.
     this._drain()
-    // 5. Writes between the snapshot and the subscription sent no event:
-    //    refetch once the engine holds a covering subscription.
+    // 4. Writes between snapshot and subscription sent no event: refetch once subscribed.
     await this._watch.subscribed?.()
     if (!this._closed) await this._refresh()
   }
@@ -190,13 +107,13 @@ class LiveWatchEngine {
           this._scheduleRefresh(ev)
         } else {
           // sentinels pass through to the consumer
-          this._buf.push(ev)
+          this._emit(ev)
           if (ev.type === 'connection/resumed' || ev.type === 'records/unreadable') this._scheduleRefresh(ev)
           if (ev.type === 'session/ended') break
         }
       }
     } catch (e) {
-      this._buf.push({ type: 'subscription/rejected',
+      this._emit({ type: 'subscription/rejected',
         reason: e?.message ?? 'underlying watch failed', error: e, records: [] })
     }
     this.close()
@@ -207,7 +124,7 @@ class LiveWatchEngine {
     this._coalesceTimer = setTimeout(() => {
       this._coalesceTimer = null
       this._refresh(triggeringEvent).catch((e) => {
-        this._buf.push({ type: 'subscription/rejected',
+        this._emit({ type: 'subscription/rejected',
           reason: e?.message ?? 'refresh failed', error: e, records: [] })
       })
     }, REFRESH_COALESCE_MS)
@@ -246,10 +163,21 @@ class LiveWatchEngine {
   /** Force a fresh server-side re-evaluation. */
   async refresh() { return this._refresh() }
 
+  _emit(ev) {
+    // status events skip the cap; an unread resumed already tells the reader to resync (one per 15-min reconnect)
+    const last = this._buf.last()
+    if (ev.type === 'connection/resumed' && last?.type === 'connection/resumed') return
+    // unread result changes fold into one spanning the gap: each holds two whole results
+    if (ev.type === 'result/changed' && last?.type === 'result/changed') { Object.assign(last, ev, { before: last.before }); return }
+    this._buf.push(ev)
+  }
+
   get events() {
     const buf = this._buf
     return {
-      [Symbol.asyncIterator]() { return buf.iterator() },
+      [Symbol.asyncIterator]() {
+        return { next: () => buf.next(), return: async () => ({ done: true }) }
+      },
     }
   }
 
@@ -262,10 +190,6 @@ class LiveWatchEngine {
   }
 }
 
-// ============================================================================
-// QueryWatch — live result-set (adapter over LiveWatchEngine)
-// ============================================================================
-
 export class QueryWatch {
   constructor(client, kind, queryArgs, opts = {}) {
     this._client = client
@@ -275,7 +199,6 @@ export class QueryWatch {
     this._records = new Map()          // xid → record
     this._initial = null
     this._engine = new LiveWatchEngine(client, {
-      prepare: () => this._warmResolver(),
       run: () => this._runQuery(),
       interest: (rows) => this._interestFor(rows),
       triggers: (ev) => typeof ev.type === 'string'
@@ -290,12 +213,6 @@ export class QueryWatch {
       },
       onRefresh: (prevRows, rows, prov) => this._emitDiff(rows, prov),
     }, opts)
-  }
-
-  // Warm the schema resolver — we need entity + relation xids.
-  async _warmResolver() {
-    const mux = getMultiplexer(this._client)
-    if (mux.resolver) await mux.resolver.ensureLoaded()
   }
 
   async _runQuery() {
@@ -313,14 +230,10 @@ export class QueryWatch {
   }
 
   _interestFor(rows) {
-    const mux = getMultiplexer(this._client)
-    const entityXid = mux.resolver?.entityXidByName(this._query.entity) ?? null
-    const relationXids = entityXid ? mux.resolver.relationsForEntity(entityXid) : []
     const interest = { records: [...collectAllXids(rows)] }
     const sid = this._opts.searchOpts?.actingSession
     if (sid) interest.actingSession = sid
     else { interest.entities = [this._query.entity]; interest.entityOps = this._opts.entityOps ?? ['insert'] }
-    if (relationXids.length) interest.relationXids = relationXids
     return interest
   }
 
@@ -336,10 +249,10 @@ export class QueryWatch {
     for (const [xid, r] of next) {
       const before = prev.get(xid)
       if (!before) {
-        this._engine._buf.push({ type: 'query/added', record: r, ...prov })
+        this._engine._emit({ type: 'query/added', record: r, ...prov })
       } else if (!rowsEqual(before, r)) {
         const { changed, beforeMap, afterMap } = diffRow(before, r)
-        this._engine._buf.push({
+        this._engine._emit({
           type: 'query/changed', record: r,
           before: beforeMap, after: afterMap, changed,
           ...prov,
@@ -349,14 +262,11 @@ export class QueryWatch {
     // Removed.
     for (const xid of prev.keys()) {
       if (!next.has(xid)) {
-        this._engine._buf.push({ type: 'query/removed', recordXid: xid, ...prov })
+        this._engine._emit({ type: 'query/removed', recordXid: xid, ...prov })
       }
     }
 
-    // Update record set + sync the underlying watch interest so new members
-    // get entity events and dropped ones stop firing. Sync the full xid tree
-    // (top-level + nested) so updates on freshly-arrived nested rows are
-    // picked up on the next event window.
+    // watch the full xid tree, nested rows included, so their updates refresh the query
     this._records = next
     const watch = this._engine.watch
     if (watch) {
@@ -367,7 +277,6 @@ export class QueryWatch {
         records,
         entities: watch.interest.entities,
         entityOps: watch.interest.entityOps,
-        relationXids: watch.interest.relationXids,
         actingSession: watch.interest.actingSession,
       }, grew ? () => this._engine._scheduleRefresh() : undefined)
     }
@@ -394,32 +303,20 @@ export class QueryWatch {
   close() { this._engine.close() }
 }
 
-// ============================================================================
-// Public factories — wired onto the client in index.js
-// ============================================================================
-
-/** `client.watchQuery(entity, args, selection, opts?)` */
+/** A live search result; `watchQuery.xsql` for XSQL, which needs `opts.entity` to know what to watch. */
 export function watchQuery(client, entity, args, selection, opts) {
   return new QueryWatch(client, 'search',
     { entity, args, selection }, opts)
 }
 
-/** `client.watchQuery.xsql(xsql, params?, opts?)` — XSQL variant. */
 watchQuery.xsql = function watchQueryXsql(client, xsql, params, opts) {
-  // The xsql path runs `client.query(xsql, params, queryOpts)`. To know
-  // which relations to watch we still need the entity name — pass it via
-  // `opts.entity`. The server does not infer it from the XSQL.
   const entity = opts?.entity
   if (!entity) {
-    throw new Error('watchQuery.xsql requires opts.entity (kebab-case root)')
+    throw new WatchError('watchQuery.xsql requires opts.entity (kebab-case root)', 'INVALID_INTEREST')
   }
   return new QueryWatch(client, 'xsql',
     { xsql, params, queryOpts: { ...opts?.searchOpts, op: opts?.op, entity }, entity }, opts)
 }
-
-// ============================================================================
-// SqlTemplateWatch — live raw-SQL result (adapter over LiveWatchEngine)
-// ============================================================================
 
 export class SqlTemplateWatch {
   constructor(client, template, params, opts = {}) {
@@ -450,8 +347,6 @@ export class SqlTemplateWatch {
         }
         return interest
       },
-      // Cache-invalidation pokes plus record-shaped data-track envelopes
-      // when the caller passed opts.records explicitly.
       triggers: (ev) => typeof ev.type === 'string'
         && (ev.type === 'entity/touched' || ev.type === 'relation/touched'
             || ev.type.startsWith('record/') || ev.type.startsWith('relation/')),
@@ -460,7 +355,7 @@ export class SqlTemplateWatch {
         this._value = after
         // Result is typically an array of rows; deep-compare via JSON.
         if (JSON.stringify(before) !== JSON.stringify(after)) {
-          this._engine._buf.push({ type: 'result/changed', before, after, ...prov })
+          this._engine._emit({ type: 'result/changed', before, after, ...prov })
         }
       },
     }, opts)

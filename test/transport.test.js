@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createClient, SynthigyError } from '../src/index.js'
+import { pkce } from '../src/login.js'
 
 const ok = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
 const tokenBody = { access_token: 't', expires_in: 300 }
@@ -99,5 +100,171 @@ describe('subscription body', () => {
     const c = createClient({ endpoint: 'http://e', token: 't', fetch: async (u, o) => { bodies.push(JSON.parse(o.body)); return ok({}) } })
     await c._setSubscriptions([{ type: 'entity', entities: ['movie'], operations: ['insert'] }], { stream: 's' })
     assert.deepEqual(bodies.at(-1).subscriptions, [{ type: 'entity', entities: ['movie'], operations: ['insert'] }])
+  })
+})
+
+describe('audit fixes 12-20', () => {
+  const sse = (text) => new Response(text, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+
+  it('a stream that closes at once backs off instead of reconnecting in a loop', async () => {
+    let opens = 0
+    const c = createClient({ endpoint: 'http://e', token: 't', fetch: async () => { opens++; return sse('') } })
+    const ac = new AbortController()
+    const stop = setTimeout(() => ac.abort(), 1500)
+    for await (const _ of c.listen({ signal: ac.signal })) { /* drain */ }
+    clearTimeout(stop)
+    assert.ok(opens <= 2, `opened ${opens} streams in 1.5 s`)
+  })
+
+  it('an abort during the reconnect wait ends listen at once', async () => {
+    const c = createClient({ endpoint: 'http://e', token: 't', fetch: async () => { throw new TypeError('fetch failed') } })
+    const ac = new AbortController()
+    const t0 = Date.now()
+    setTimeout(() => ac.abort(), 50)
+    for await (const _ of c.listen({ signal: ac.signal })) { /* drain */ }
+    assert.ok(Date.now() - t0 < 500)
+  })
+
+  it('CRLF framed events are delivered', async () => {
+    const c = createClient({ endpoint: 'http://e', token: 't', fetch: async () => sse('event: data\r\ndata: {"type":"record/update"}\r\n\r\n') })
+    const ac = new AbortController()
+    for await (const ev of c.listen({ signal: ac.signal })) {
+      if (ev.type === 'sse/open') continue
+      assert.equal(ev.type, 'record/update')
+      ac.abort()
+      break
+    }
+  })
+
+  it('a data call takes an AbortSignal', async () => {
+    const c = createClient({ endpoint: 'http://e', token: 't', fetch: (_u, init) => new Promise((_r, reject) => {
+      if (init.signal?.aborted) return reject(init.signal.reason)
+      init.signal?.addEventListener('abort', () => reject(init.signal.reason))
+    }) })
+    const ac = new AbortController()
+    const p = c.whoami({ signal: ac.signal })
+    ac.abort()
+    await assert.rejects(p, { name: 'AbortError' })
+  })
+
+  it('a 401 on a streamed upload is not replayed with the spent stream', async () => {
+    let uploads = 0
+    const c = createClient({ endpoint: 'http://e', clientId: 'a', clientSecret: 's', fetch: async (u) => {
+      if (String(u).endsWith('/oauth/token')) return ok(tokenBody)
+      uploads++
+      return new Response('', { status: 401 })
+    } })
+    const stream = new ReadableStream({ start(ctl) { ctl.enqueue(new Uint8Array([1])); ctl.close() } })
+    await assert.rejects(c.files.put('/a/b.bin', stream), { code: 'UNAUTHORIZED' })
+    assert.equal(uploads, 1)
+  })
+
+  it('a token minted before clear() is not cached over the next one', async () => {
+    let n = 0
+    let release
+    const c = createClient({ endpoint: 'http://e', clientId: 'a', clientSecret: 's', fetch: async (u) => {
+      if (!String(u).endsWith('/oauth/token')) return ok(dataBody)
+      const k = ++n
+      if (k === 1) await new Promise((r) => { release = r })
+      return ok({ access_token: `t${k}`, expires_in: 300 })
+    } })
+    const first = c.token()
+    await new Promise((r) => setTimeout(r, 5))
+    c._tokenManager.clear()
+    assert.equal(await c.token(), 't2')
+    release()
+    assert.equal(await first, 't1')
+    assert.equal(await c.token(), 't2')
+  })
+
+  it('a token response without access_token is refused, not cached', async () => {
+    const c = createClient({ endpoint: 'http://e', clientId: 'a', clientSecret: 's', fetch: async () => ok({ expires_in: 300 }) })
+    await assert.rejects(c.token(), { code: 'UNAUTHORIZED' })
+  })
+
+  it('login.complete without a code refuses before spending the login state', async () => {
+    const { MemoryLoginStore } = await import('../src/index.js')
+    const c = createClient({ endpoint: 'http://e', clientId: 'a', clientSecret: 's', loginStore: new MemoryLoginStore(), fetch: async () => ok({}) })
+    const { url } = await c.login.start({ redirectUri: 'http://app/cb' })
+    const state = new URL(url).searchParams.get('state')
+    await assert.rejects(c.login.complete({ state, redirectUri: 'http://app/cb' }), { code: 'LOGIN_EXCHANGE_FAILED' })
+    assert.deepEqual(await c.login.cancel(state), { returnTo: '/' })
+  })
+})
+
+describe('browser-safe ids', () => {
+  it('a call works with no Buffer and no crypto.randomUUID (a plain-HTTP page)', async () => {
+    const buffer = globalThis.Buffer
+    const uuid = globalThis.crypto.randomUUID
+    globalThis.Buffer = undefined
+    globalThis.crypto.randomUUID = undefined
+    try {
+      let id
+      const c = createClient({ endpoint: 'http://e', token: 't', fetch: async (_u, init) => {
+        id = init.headers['X-Request-Id']
+        return { ok: true, status: 200, headers: new Map(), json: async () => dataBody }
+      } })
+      await c.whoami()
+      assert.match(id, /^[0-9a-f]{16}$/)
+    } finally {
+      globalThis.Buffer = buffer
+      globalThis.crypto.randomUUID = uuid
+    }
+  })
+})
+
+describe('login on a plain-HTTP page', () => {
+  it('pkce refuses with INSECURE_CONTEXT when crypto.subtle is hidden', async () => {
+    const real = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { getRandomValues: (a) => real.get ? real.get.call(globalThis).getRandomValues(a) : real.value.getRandomValues(a) } })
+    try {
+      await assert.rejects(pkce(), (e) => e.code === 'INSECURE_CONTEXT' && e.category === 'auth' && !e.retryable)
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', real)
+    }
+  })
+})
+
+describe('stream uploads outside Node', () => {
+  it('a browser gets the stream buffered, without duplex', async () => {
+    let sent
+    const c = createClient({ endpoint: 'http://e', token: 't', fetch: async (_u, init) => {
+      sent = init
+      return { ok: true, status: 200, headers: new Map(), json: async () => ({ xid: 'f1' }) }
+    } })
+    const stream = new ReadableStream({ start(ctl) { ctl.enqueue(new TextEncoder().encode('ab')); ctl.enqueue(new TextEncoder().encode('c')); ctl.close() } })
+    const proc = Object.getOwnPropertyDescriptor(globalThis, 'process')
+    Object.defineProperty(globalThis, 'process', { configurable: true, value: undefined })
+    let put
+    try { put = c.files.put({ name: 'x.txt' }, stream) } finally { Object.defineProperty(globalThis, 'process', proc) }
+    await put
+    assert.ok(sent.body instanceof Blob, 'buffered to a Blob')
+    assert.equal(await sent.body.text(), 'abc')
+    assert.equal(sent.duplex, undefined)
+  })
+  it('a browser gets an async iterable buffered too', async () => {
+    let sent
+    const c = createClient({ endpoint: 'http://e', token: 't', fetch: async (_u, init) => {
+      sent = init
+      return { ok: true, status: 200, headers: new Map(), json: async () => ({ xid: 'f1' }) }
+    } })
+    const chunks = (async function* () { yield new TextEncoder().encode('ab'); yield new TextEncoder().encode('c') })()
+    const proc = Object.getOwnPropertyDescriptor(globalThis, 'process')
+    Object.defineProperty(globalThis, 'process', { configurable: true, value: undefined })
+    let put
+    try { put = c.files.put({ name: 'x.txt' }, chunks) } finally { Object.defineProperty(globalThis, 'process', proc) }
+    await put
+    assert.ok(sent.body instanceof Blob, 'buffered to a Blob')
+    assert.equal(await sent.body.text(), 'abc')
+    assert.equal(sent.duplex, undefined)
+  })
+  it('Node keeps streaming with duplex half', async () => {
+    let sent
+    const c = createClient({ endpoint: 'http://e', token: 't', fetch: async (_u, init) => {
+      sent = init
+      return { ok: true, status: 200, headers: new Map(), json: async () => ({ xid: 'f1' }) }
+    } })
+    await c.files.put({ name: 'x.txt' }, (async function* () { yield new Uint8Array([1]) })())
+    assert.equal(sent.duplex, 'half')
   })
 })

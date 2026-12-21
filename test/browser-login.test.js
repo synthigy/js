@@ -216,6 +216,24 @@ describe('createBrowserLogin', () => {
     login.removeUser()
   })
 
+  it('a renewal that lands after removeUser does not sign the user back in', async () => {
+    const server = nonceEchoingServer('late')
+    const login = loginWith(server.fetch)
+    env.onFrame = (frame) => {
+      const src = new URL(frame.src)
+      server.nonces.push(src.searchParams.get('nonce'))
+      setTimeout(() => env.message({
+        origin: APP, source: frame.contentWindow,
+        data: { source: 'synthigy-login', url: `${CB}?code=silent&state=${src.searchParams.get('state')}` },
+      }), 0)
+    }
+    const renewal = login.renew()
+    login.removeUser()
+    await assert.rejects(renewal, { code: 'LOGIN_STATE_UNKNOWN' })
+    assert.equal(login.token, null)
+    assert.equal(login.user, null)
+  })
+
   it('renew rejects a foreign state and times out, reporting silentRenewError', async () => {
     const login = loginWith(async () => json(500, {}), { silentTimeoutMs: 20 })
     const errors = []

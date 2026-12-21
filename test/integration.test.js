@@ -325,7 +325,7 @@ describe('integration', { skip }, () => {
         const rows = await c.search('User', null, {})
         const xids = rows.map(r => r.xid).filter(Boolean).slice(0, 2)
         assert.ok(xids.length > 0, 'need at least one User xid to subscribe to')
-        await c._subscribe(xids)
+        await c._setSubscriptions([{ records: xids }])
 
         const status = await c.subscriptions()
         assert.ok(Array.isArray(status.subscriptions))
@@ -334,12 +334,12 @@ describe('integration', { skip }, () => {
         assert.ok(xids.every(x => dataItem.records.includes(x)),
           `subscribed xids missing from status: ${JSON.stringify(dataItem)}`)
 
-        await c._unsubscribe(xids)
+        await c._setSubscriptions([])
         const after = await c.subscriptions()
         assert.ok(!after.subscriptions.some(s => (s.type ?? 'data') === 'data'),
           `data sub should be gone: ${JSON.stringify(after.subscriptions)}`)
       } finally {
-        await c._clearSubscriptions().catch(() => {})
+        await c._setSubscriptions([]).catch(() => {})
       }
     })
 
@@ -352,7 +352,7 @@ describe('integration', { skip }, () => {
         assert.ok(ent && ent.entities.includes('User'),
           `entity sub not in status: ${JSON.stringify(status.subscriptions)}`)
       } finally {
-        await c._clearSubscriptions().catch(() => {})
+        await c._setSubscriptions([]).catch(() => {})
       }
     })
 
@@ -365,7 +365,7 @@ describe('integration', { skip }, () => {
         assert.ok(rel && rel.relations.length > 0,
           `relation sub not in status: ${JSON.stringify(status.subscriptions)}`)
       } finally {
-        await c._clearSubscriptions().catch(() => {})
+        await c._setSubscriptions([]).catch(() => {})
       }
     })
 
@@ -379,14 +379,14 @@ describe('integration', { skip }, () => {
         assert.ok(ent && ent.entities.includes('User Group') && !ent.entities.includes('User'),
           `expected only User Group after replace: ${JSON.stringify(status.subscriptions)}`)
       } finally {
-        await c._clearSubscriptions().catch(() => {})
+        await c._setSubscriptions([]).catch(() => {})
       }
     })
 
     it('clearSubscriptions empties the session', async () => {
       const c = makeClient()
       await c._setSubscriptions([{ type: 'entity', entities: ['User'] }])
-      await c._clearSubscriptions()
+      await c._setSubscriptions([])
       const status = await c.subscriptions()
       assert.equal(status.subscriptions.length, 0,
         `expected empty after clear: ${JSON.stringify(status.subscriptions)}`)
@@ -408,7 +408,7 @@ describe('integration', { skip }, () => {
         // We may or may not have received events — the point is it terminates cleanly
         assert.ok(Array.isArray(events))
       } finally {
-        await c._clearSubscriptions().catch(() => {})
+        await c._setSubscriptions([]).catch(() => {})
       }
     })
   })

@@ -304,7 +304,7 @@ describe('watch — buffer modes with a consumer that stops reading', { skip }, 
     await c.purge('movie', { xid: eq(x) })
   })
 
-  it('lossless keeps every event', async () => {
+  it('lossless drops nothing that reached it; updates the server merged are flagged', async () => {
     const x = newXid()
     const w = c.watch({ records: [x] }, { backpressure: 'lossless' })
     const slow = stalled(w)
@@ -313,26 +313,31 @@ describe('watch — buffer modes with a consumer that stops reading', { skip }, 
     await sleep(400)
     const got = await slow.drain()
     w.close()
-    assert.deepEqual(got.map((e) => e.type), ['record/insert', ...Array(9).fill('record/update')])
-    assert.deepEqual(got.slice(1).map((e) => e.after.release_year), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert.equal(got[0].type, 'record/insert')
+    const updates = got.slice(1)
+    assert.ok(updates.every((e) => e.type === 'record/update'), JSON.stringify(got.map((e) => e.type)))
+    const years = updates.map((e) => e.after.release_year)
+    assert.deepEqual(years, [...years].sort((a, b) => a - b), 'in write order')
+    assert.equal(years.at(-1), 9, 'the newest value arrives')
+    if (updates.length < 9) assert.ok(updates.some((e) => e.merged === true), 'fewer updates than writes means some were merged, and say so')
     await c.purge('movie', { xid: eq(x) })
   })
 
   it('lossless past its buffer says paused instead of growing', async () => {
-    const x = newXid()
-    const w = c.watch({ records: [x] }, { backpressure: 'lossless', bufferSize: 4 })
+    const xs = Array.from({ length: 6 }, () => newXid())
+    const w = c.watch({ records: xs }, { backpressure: 'lossless', bufferSize: 4 })
     const slow = stalled(w)
     await w.subscribed()
-    await writes(x, 9)
+    for (const x of xs) await c.sync('movie', { xid: x, title: `${T}-buf`, release_year: 0 })
     await sleep(400)
     const got = await slow.drain()
     w.close()
     assert.ok(got.some((e) => e.type === 'paused'), JSON.stringify(got.map((e) => e.type)))
     assert.ok(got.length <= 5 + 1)
-    await c.purge('movie', { xid: eq(x) })
+    for (const x of xs) await c.purge('movie', { xid: eq(x) })
   })
 
-  it('coalesce keeps at most bufferSize live events across distinct records, newest last', async () => {
+  it('coalesce never drops a record past bufferSize: every record, in order', async () => {
     const xs = Array.from({ length: 10 }, () => newXid())
     const w = c.watch({ records: xs }, { bufferSize: 4 })
     const slow = stalled(w)
@@ -341,8 +346,7 @@ describe('watch — buffer modes with a consumer that stops reading', { skip }, 
     await sleep(400)
     const got = await slow.drain()
     w.close()
-    assert.equal(got.length, 4)
-    assert.deepEqual(got.map((e) => e.record), xs.slice(-4), 'the oldest went, the newest stayed')
+    assert.deepEqual(got.map((e) => e.record), xs, 'records do not count against bufferSize')
     await c.purge('movie', { title: like(`${T}-cap2-%`) })
   })
 

@@ -71,6 +71,8 @@ export interface ExecOpts {
   /** Session id (`sid`) the call acts through; the user is the session's. */
   actingSession?: string
   keyFormat?: KeyFormat
+  /** Abort the call; a write already sent may still have run. */
+  signal?: AbortSignal
 }
 
 export interface WriteOpts extends ExecOpts {
@@ -547,7 +549,7 @@ export type SynthigyErrorCode =
   | 'INVALID_CLIENT' | 'INVALID_SCOPE' | 'INVALID_AUDIENCE'
   | 'ENTITY_FORBIDDEN' | 'RELATION_FORBIDDEN' | 'ATTRIBUTE_FORBIDDEN'
   | 'ROW_FORBIDDEN' | 'CREATE_FORBIDDEN' | 'DELETE_FORBIDDEN' | 'SLOT_OCCUPIED'
-  | 'NO_LOGIN_STORE' | 'LOGIN_REQUIRES_CONFIDENTIAL_CLIENT'
+  | 'NO_LOGIN_STORE' | 'INSECURE_CONTEXT' | 'LOGIN_REQUIRES_CONFIDENTIAL_CLIENT'
   | 'LOGIN_STATE_UNKNOWN' | 'LOGIN_NONCE_MISMATCH' | 'LOGIN_EXCHANGE_FAILED'
   | 'INVALID_BODY' | 'NO_OPERATIONS' | 'BAD_OP' | 'MISSING_ENTITY'
   | 'BAD_ARGS_SHAPE'
@@ -1307,19 +1309,18 @@ export interface WatchInterest {
   entities?: string[]
   /** Ops the entity pokes are narrowed to; omit for all. */
   entityOps?: ('insert' | 'update' | 'delete' | 'change')[]
-  /** Relation xids matched locally against link/unlink events. */
-  relationXids?: string[]
 }
 
 export interface WatchOpts {
   /**
-   * 'coalesce' (default) — collapse repeated entity events on the same record
-   * into the latest state; past `bufferSize` live events the oldest goes, while
-   * backfilled events and sentinels stay. 'lossless' — preserve every event;
-   * emit a 'paused' sentinel on overflow.
+   * 'coalesce' (default) — one pending event per record (latest state, first
+   * position, never dropped) and per touched name; links past `bufferSize` give
+   * one 'paused' sentinel. 'lossless' — drop nothing that reached the client
+   * (updates the server merged arrive flagged `merged`); emit a 'paused'
+   * sentinel on overflow. Backfilled events and sentinels always stay.
    */
   backpressure?: 'coalesce' | 'lossless'
-  /** Per-iterator buffer size (default 100). */
+  /** Per-iterator cap of counted events: links in coalesce mode (default 10000), every live event in lossless (default 100). */
   bufferSize?: number
   signal?: AbortSignal
   /**
@@ -1357,6 +1358,8 @@ export interface RecordEvent extends WatchProvenance {
   changed?: string[]
   /** Set on events replayed from /history after a reconnect (WatchOpts.backfill). */
   fromBackfill?: true
+  /** Several updates folded into this one (first before, last after); the steps between were not delivered. */
+  merged?: true
 }
 
 export interface RelationEvent extends WatchProvenance {
@@ -1387,7 +1390,7 @@ export interface Watch {
   /** @deprecated interest mutation will be removed in 0.8 — set the full interest at creation */
   setInterest(interest: WatchInterest): void
 
-  /** Resolves once the engine holds a subscription covering this watch (or it failed; a sentinel says so). */
+  /** Resolves once the engine holds a subscription covering this watch; a busy or unreachable engine is retried with backoff, a refusal ends it with a `subscription/rejected` sentinel. */
   subscribed(): Promise<void>
 
   /** Suppress the next event carrying this request-id. Auto-expires after ttlMs. */

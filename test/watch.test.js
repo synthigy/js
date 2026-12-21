@@ -281,30 +281,95 @@ describe('CoalesceBuffer — backpressure modes', () => {
     assert.equal(race, 'EMPTY', 'a live event while still paused is dropped')
   })
 
-  test('coalesce: past the size the oldest live event goes and a sentinel stays', async () => {
-    const buf = new CoalesceBuffer({ mode: 'coalesce', size: 3 })
+  test('coalesce: records never drop past the cap; links past it pause once, sentinels and replays stay', async () => {
+    const buf = new CoalesceBuffer({ mode: 'coalesce', size: 2 })
     buf.push({ type: 'records/unreadable', sid: 's', code: 'RECORD_NOT_READABLE', records: ['a'] })
-    for (const r of ['a', 'b', 'c', 'd', 'e']) buf.push(rec(r, { n: 1 }))
-    const got = []
-    for (let i = 0; i < 4; i++) got.push((await buf.next()).value)
-    assert.deepEqual(got.map((e) => e.record ?? e.type), ['records/unreadable', 'c', 'd', 'e'])
-    const race = await Promise.race([
-      buf.next().then(() => 'GOT'),
-      new Promise((r) => setTimeout(() => r('EMPTY'), 30)),
-    ])
-    assert.equal(race, 'EMPTY', 'three live events and the sentinel, nothing else')
+    for (const r of ['a', 'b', 'c']) buf.push(rec(r, { n: 1 }))
+    buf.push({ ...rec('h', { n: 1 }), fromBackfill: true })
+    for (const p of ['b1', 'b2', 'b3', 'b4']) buf.push({ type: 'relation/link', data: ['a', p] })
+    buf.push({ type: 'connection/resumed' })
+    buf.push(rec('d', { n: 1 }))
+    const got = await drainAll(buf)
+    assert.deepEqual(got.map((e) => e.record ?? e.data?.[1] ?? e.type),
+      ['records/unreadable', 'a', 'b', 'c', 'h', 'b1', 'b2', 'paused', 'connection/resumed', 'd'])
   })
 
-  test('coalesce: a replayed history never drops, and live events keep their own cap', async () => {
-    const buf = new CoalesceBuffer({ mode: 'coalesce', size: 2 })
-    const history = ['h1', 'h2', 'h3', 'h4', 'h5']
-    for (const r of history) buf.push({ ...rec(r, { n: 1 }), fromBackfill: true })
-    for (const r of ['x', 'y', 'z']) buf.push(rec(r, { n: 1 }))
-    const got = []
-    for (let i = 0; i < 7; i++) got.push((await buf.next()).value.record)
-    assert.deepEqual(got, [...history, 'y', 'z'])
+  test('coalesce: a drained buffer pauses again on the next overflow', async () => {
+    const buf = new CoalesceBuffer({ mode: 'coalesce', size: 3 })
+    for (let round = 0; round < 2; round++) {
+      for (let i = 0; i < 5; i++) buf.push({ type: 'relation/link', data: ['a', `b${i}`] })
+      const got = []
+      for (let i = 0; i < 4; i++) got.push((await buf.next()).value.type)
+      assert.deepEqual(got, ['relation/link', 'relation/link', 'relation/link', 'paused'])
+    }
+  })
+
+  test('coalesce: 3000 updates over 300 records fold to the 300 latest, in first-change order', async () => {
+    const buf = new CoalesceBuffer()
+    for (let n = 0; n < 3000; n++) buf.push({ type: 'record/update', record: `r-${n % 300}`, after: { n }, changed: ['n'] })
+    const got = await drainAll(buf)
+    assert.deepEqual(got.map((e) => e.record), Array.from({ length: 300 }, (_, i) => `r-${i}`))
+    assert.deepEqual(got.map((e) => e.after.n), Array.from({ length: 300 }, (_, i) => 2700 + i))
+  })
+
+  test('coalesce: entity/touched and relation/touched fold per name', async () => {
+    const buf = new CoalesceBuffer()
+    buf.push({ type: 'entity/touched', entity: 'movie', ts: 't1' })
+    buf.push({ type: 'relation/touched', relation: 'cast', ts: 't1' })
+    buf.push({ type: 'entity/touched', entity: 'movie', ts: 't2' })
+    buf.push({ type: 'entity/touched', entity: 'actor', ts: 't3' })
+    const got = await drainAll(buf)
+    assert.deepEqual(got.map((e) => `${e.entity ?? e.relation}@${e.ts}`), ['movie@t2', 'cast@t1', 'actor@t3'])
+  })
+
+  test('coalesce: link then unlink of one pair both arrive, in order', async () => {
+    const buf = new CoalesceBuffer()
+    buf.push({ type: 'relation/link', data: ['a', 'b'] })
+    buf.push({ type: 'relation/unlink', data: ['a', 'b'] })
+    assert.deepEqual((await drainAll(buf)).map((e) => e.type), ['relation/link', 'relation/unlink'])
+  })
+
+  test('coalesce: insert/delete churn keeps at most two entries', async () => {
+    const buf = new CoalesceBuffer()
+    buf.push({ type: 'record/delete', record: 'x' })
+    for (let i = 0; i < 1000; i++) {
+      buf.push({ type: 'record/insert', record: 'x', after: {} })
+      buf.push({ type: 'record/delete', record: 'x' })
+    }
+    buf.push({ type: 'record/insert', record: 'x', after: { n: 1 } })
+    const got = await drainAll(buf)
+    assert.deepEqual(got.map((e) => e.type), ['record/delete', 'record/insert'])
+    assert.deepEqual(got[1].after, { n: 1 })
+  })
+
+  test('coalesce: a live delete never jumps ahead of a replayed life', async () => {
+    const buf = new CoalesceBuffer()
+    buf.push({ type: 'record/delete', record: 'x' })
+    buf.push({ type: 'record/insert', record: 'x', after: {} })
+    buf.push({ type: 'record/insert', record: 'x', fromBackfill: true, after: {} })
+    buf.push({ type: 'record/update', record: 'x', after: { n: 1 } })
+    buf.push({ type: 'record/delete', record: 'x' })
+    assert.equal((await drainAll(buf)).at(-1).type, 'record/delete')
+  })
+
+  test('coalesce: a long drain stays in order across compactions', async () => {
+    const buf = new CoalesceBuffer()
+    for (let i = 0; i < 5000; i++) buf.push(rec(`r-${i}`, { n: i }))
+    for (let i = 0; i < 3000; i++) assert.equal((await buf.next()).value.record, `r-${i}`)
+    buf.push(rec('r-4000', { n: -1 }))
+    buf.push(rec('r-new', { n: 1 }))
+    const rest = await drainAll(buf)
+    assert.equal(rest.length, 2001)
+    assert.equal(rest[1000].after.n, -1, 'a pending record still merges after compaction')
+    assert.equal(rest.at(-1).record, 'r-new')
   })
 })
+
+async function drainAll(buf) {
+  buf.close()
+  const out = []
+  for (;;) { const r = await buf.next(); if (r.done) return out; out.push(r.value) }
+}
 
 // Fake client: the multiplexer consumes client.listen() (async generator) and
 // POSTs client._setSubscriptions(items). We stub both so fusion can be observed
@@ -2065,5 +2130,121 @@ describe('review fixes', () => {
     grown()
     await new Promise((r) => setTimeout(r, 200))
     assert.equal(runs, before)
+  })
+})
+
+describe('a busy subscribe is resent until it lands', () => {
+  test('two SERVER_BUSY refusals, then subscribed() resolves and no rejection reaches the watch', async () => {
+    const client = fakeClient()
+    let tries = 0
+    client._setSubscriptions = async (items) => {
+      if (++tries <= 2) throw new SynthigyError('The server is busy; retry shortly', 'SERVER_BUSY')
+      client.calls.push(items)
+    }
+    const mux = new WatchMultiplexer(client, { schema: false })
+    const w = new Watch(mux, { records: ['u-1'] })
+    const it = w.events[Symbol.asyncIterator]()
+    await w.subscribed()
+    assert.equal(tries, 3)
+    const got = await Promise.race([it.next(), new Promise((res) => setTimeout(() => res(null), 100))])
+    assert.equal(got, null, 'no sentinel')
+    w.close(); mux.close()
+  })
+
+  test('a refusal that would fail again still ends the watch', async () => {
+    const client = fakeClient()
+    let tries = 0
+    client._setSubscriptions = async () => { tries++; throw new SynthigyError('no', 'FORBIDDEN') }
+    const mux = new WatchMultiplexer(client, { schema: false })
+    const w = new Watch(mux, { records: ['u-1'] })
+    const ev = await w.events[Symbol.asyncIterator]().next()
+    assert.equal(ev.value.type, 'subscription/rejected')
+    await settle()
+    assert.equal(tries, 1, 'not resent')
+    w.close(); mux.close()
+  })
+})
+
+describe('audit fixes', () => {
+  test('a watch made with an aborted signal still reports subscribed', async () => {
+    const ac = new AbortController(); ac.abort()
+    const w = new Watch(fakeMux(), { records: ['A'] }, { signal: ac.signal })
+    assert.equal(w.closed, true)
+    await w.subscribed()
+  })
+
+  test('relationXids is no longer an interest key', () => {
+    assert.throws(() => new Watch(fakeMux(), { records: ['A'], relationXids: ['R'] }), { code: 'INVALID_INTEREST' })
+  })
+
+  test('watchQuery.xsql without opts.entity throws a coded WatchError', async () => {
+    const { watchQuery } = await import('../src/watch-query.js')
+    assert.throws(() => watchQuery.xsql({}, 'movie\n  xid', {}), { name: 'WatchError', code: 'INVALID_INTEREST' })
+  })
+
+  test('a live query nobody reads keeps a bounded number of events', async () => {
+    const { watchQuery } = await import('../src/watch-query.js')
+    let n = 0
+    const client = {
+      __watchMux: { resolver: null },
+      search: async () => [{ xid: 'A', n: n++ }],
+      watch: () => ({
+        events: { async *[Symbol.asyncIterator]() { await new Promise(() => {}) } },
+        close() {}, subscribed: async () => {}, interest: {}, _setInterest() {},
+      }),
+    }
+    const w = watchQuery(client, 'movie', {}, ['xid', 'n'])
+    await w.ready()
+    for (let i = 0; i < 1500; i++) await w.refresh()
+    w.close()
+    const types = []
+    for await (const ev of w.events) types.push(ev.type)
+    assert.equal(types.length, 1001)
+    assert.equal(types.at(-1), 'paused')
+  })
+
+  test('unread live aggregate changes fold into one', async () => {
+    const { watchSqlTemplate } = await import('../src/watch-query.js')
+    let n = 0
+    const client = {
+      __watchMux: { resolver: null },
+      sqlTemplate: async () => [{ n: n++ }],
+      watch: () => ({
+        events: { async *[Symbol.asyncIterator]() { await new Promise(() => {}) } },
+        close() {}, subscribed: async () => {}, interest: {}, _setInterest() {},
+      }),
+    }
+    const w = watchSqlTemplate(client, 'SELECT 1', {}, { entities: ['movie'] })
+    await w.ready()
+    for (let i = 0; i < 50; i++) await w.refresh()
+    w.close()
+    const evs = []
+    for await (const ev of w.events) evs.push(ev)
+    assert.equal(evs.length, 1)
+    assert.deepEqual(evs[0].before, [{ n: 0 }])
+    assert.deepEqual(evs[0].after, [{ n: 51 }])
+    assert.deepEqual(w.value, [{ n: 51 }])
+  })
+
+  test('reconnects pile up as one unread connection/resumed', async () => {
+    const { watchQuery } = await import('../src/watch-query.js')
+    const client = {
+      __watchMux: { resolver: null },
+      search: async () => [{ xid: 'A' }],
+      watch: () => ({
+        events: { async *[Symbol.asyncIterator]() {
+          for (let i = 0; i < 500; i++) yield { type: 'connection/resumed', gap: [null, null] }
+          await new Promise(() => {})
+        } },
+        close() {}, subscribed: async () => {}, interest: {}, _setInterest() {},
+      }),
+    }
+    const w = watchQuery(client, 'movie', {}, ['xid'])
+    await w.ready()
+    await new Promise((r) => setTimeout(r, 20))
+    w.close()
+    const types = []
+    for await (const ev of w.events) types.push(ev.type)
+    assert.deepEqual(types, ['connection/resumed'])
   })
 })

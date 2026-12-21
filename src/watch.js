@@ -1,8 +1,4 @@
-/** `client.watch()` and `client.watchSchema()`: live record events over one shared stream (notes: docs/plans/sdk/JS-WATCH-LAYER.md). */
-
-// ============================================================================
-// Errors
-// ============================================================================
+/** `client.watch()` and `client.watchSchema()`: live record events over one shared stream. */
 
 export class WatchError extends Error {
   constructor(message, code, details) {
@@ -13,20 +9,13 @@ export class WatchError extends Error {
   }
 }
 
-// ============================================================================
-// Schema resolver — attr-xid → attribute-name, entity-xid → entity-name
-// ============================================================================
-
-/** Attribute and entity xid to name maps from `client.schema()`, one per client. @private */
+/** Attribute xid to name map from `client.schema()`, one per client. @private */
 class SchemaResolver {
   constructor(client) {
     this._client = client
     this._loaded = false
     this._loading = null              // in-flight promise; coalesces concurrent waiters
     this._attrXidToName = new Map()   // 'JAN1Rh8…' → 'title'
-    this._tableXidToName = new Map()  // 'CuquTM…' → 'movie'
-    this._nameToTableXid = new Map()  // 'movie'   → 'CuquTM…'
-    this._relsByEntity = new Map()    // entity-xid → [relation-xid]; both directions
   }
 
   /** Best-effort: returns the cached map; loads if not yet loaded. */
@@ -44,49 +33,14 @@ class SchemaResolver {
 
   async _fetch() {
     try {
-      // /schema is the SDK introspection surface — plain JSON, IAM-projected,
-      // includes xid maps as of the schema-xid-augment landing. Source is
-      // the runtime model (deployed + identity + audit + reference relations)
-      // so we cover everything the wire actually emits.
-      //
-      // Shape:
-      //   { 'id-key',
-      //     entities: { '<kebab-name>': {
-      //       name, xid,
-      //       attributes: {<kebab-attr>: type-string},
-      //       relations:  {<label>:     {to, cardinality}},
-      //       constraints, xids: {attributes, relations} }}}
       const schema = await this._client.schema()
       const attr = new Map()
-      const table = new Map()
-      const nameToTable = new Map()
-      const relsByEntity = new Map()
-
-      const entities = schema?.entities ?? {}
-      for (const [name, entity] of Object.entries(entities)) {
-        const xid = entity?.xid
-        if (xid) {
-          table.set(String(xid), name)
-          nameToTable.set(name, String(xid))
-        }
-        const attrXids = entity?.xids?.attributes ?? {}
-        for (const [attrName, attrXid] of Object.entries(attrXids)) {
+      for (const entity of Object.values(schema?.entities ?? {})) {
+        for (const [attrName, attrXid] of Object.entries(entity?.xids?.attributes ?? {})) {
           if (attrXid) attr.set(String(attrXid), attrName)
         }
-        const relXids = entity?.xids?.relations ?? {}
-        const xids = Object.values(relXids).map(String).filter(Boolean)
-        if (xid && xids.length) {
-          const existing = relsByEntity.get(String(xid)) ?? []
-          // Each side of a relation references the same xid; Set dedupes
-          // when a future caller fuses across entities.
-          relsByEntity.set(String(xid), [...new Set([...existing, ...xids])])
-        }
       }
-
       this._attrXidToName = attr
-      this._tableXidToName = table
-      this._nameToTableXid = nameToTable
-      this._relsByEntity = relsByEntity
       this._loaded = true
     } catch (e) {
       // Don't poison the cache on transient failure; next ensureLoaded retries.
@@ -99,102 +53,129 @@ class SchemaResolver {
   attrName(xid) {
     return this._attrXidToName.get(String(xid)) ?? String(xid)
   }
-  entityName(xid) {
-    return this._tableXidToName.get(String(xid)) ?? null
-  }
-  /** Kebab-case entity-name → entity-xid; null if not found. */
-  entityXidByName(name) {
-    return this._nameToTableXid.get(kebab(name)) ?? null
-  }
-  /** All relation xids that have `entityXid` on either from or to side. */
-  relationsForEntity(entityXid) {
-    if (!entityXid) return []
-    return this._relsByEntity.get(String(entityXid)) ?? []
-  }
-  /** True if the resolver successfully populated its maps. */
-  isLoaded() { return this._loaded }
 }
 
-function kebab(s) {
-  if (s == null) return null
-  return String(s)
-    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-    .replace(/[\s_]+/g, '-')
-    .toLowerCase()
-}
+const RETRY_MAX_MS = 30000
 
-// ============================================================================
-// Coalescing buffer — one per AsyncIterator
-// ============================================================================
+/** A subscription set the engine never applied: busy, unreachable or failing on its side. */
+const isRetryableSet = (e) => e?.code === 'SERVER_BUSY' || e?.code === 'NETWORK_ERROR' || e?.retryable === true || e?.status >= 500
 
 const SENTINELS = new Set(['connection/resumed', 'session/ended', 'records/unreadable', 'schema/changed', 'subscription/rejected', 'paused'])
 const isKept = (ev) => ev.fromBackfill || SENTINELS.has(ev.type)
 
-/** Per-iterator event queue, `coalesce` or `lossless`. @private */
+/** Default caps: coalesce counts only link events (records and touched names fold), lossless counts every live event. */
+export const COALESCE_CAP = 10000
+export const LOSSLESS_SIZE = 100
+
+/** Per-iterator event queue: `coalesce` keeps one pending entry per record or touched name and says paused past the cap of other events; `lossless` says paused on overflow. @private */
 export class CoalesceBuffer {
-  constructor({ mode = 'coalesce', size = 100 } = {}) {
+  constructor({ mode = 'coalesce', size } = {}) {
     this._mode = mode
-    this._size = size
-    this._queue = []                // ordered events
-    this._byRecord = new Map()      // record-xid → queue index (for coalesce)
-    this._waiters = []              // pending resolvers when buffer is empty
+    this._size = size ?? (mode === 'coalesce' ? COALESCE_CAP : LOSSLESS_SIZE)
+    this._slots = []
+    this._head = 0
+    this._byRecord = new Map()
+    this._byName = new Map()
+    this._dead = new Map()          // record → its pending delete with a newer life queued behind it
+    this._count = 0
+    this._waiters = []
     this._closed = false
     this._paused = false
   }
 
+  _counts(ev) {
+    if (isKept(ev)) return false
+    if (this._mode === 'lossless') return true
+    const t = ev.type ?? ''
+    return !(t.startsWith('record/') || t.endsWith('/touched'))
+  }
+
   push(ev) {
     if (this._closed) return
-    if (this._mode === 'coalesce' && ev.type?.startsWith('record/')) {
-      const xid = ev.record
-      const existing = this._byRecord.get(xid)
-      if (existing !== undefined) {
-        const prev = this._queue[existing]
-        if (!prev.fromBackfill && !ev.fromBackfill && prev.type !== 'record/delete') {
-          if (ev.type === 'record/delete') {
-            this._queue[existing] = ev
-            return this._wake()
+    const t = ev.type ?? ''
+    if (this._mode === 'coalesce') {
+      if (t === 'entity/touched' || t === 'relation/touched') {
+        const name = `${t} ${t === 'entity/touched' ? ev.entity : ev.relation}`
+        const slot = this._byName.get(name)
+        if (slot) slot.ev = ev
+        else this._byName.set(name, this._append(ev))
+        return this._wake()
+      }
+      if (t.startsWith('record/') && !ev.fromBackfill) {
+        const slot = this._byRecord.get(ev.record)
+        const prev = slot?.ev
+        if (prev && !prev.fromBackfill && prev.type !== 'record/delete' && (t === 'record/delete' || t === 'record/update')) {
+          const dead = this._dead.get(ev.record)
+          this._dead.delete(ev.record)
+          if (t === 'record/delete' && dead && !dead.gone) {
+            slot.gone = true
+            dead.ev = ev
+            this._byRecord.set(ev.record, dead)
+          } else if (t === 'record/delete') {
+            slot.ev = ev
+          } else {
+            if (dead) this._dead.set(ev.record, dead)
+            slot.ev = mergeUpdate(prev, ev)
           }
-          if (ev.type === 'record/update') {
-            const merged = {
-              ...ev,
-              type: prev.type,
-              after: prev.after && ev.after ? { ...prev.after, ...ev.after } : (ev.after ?? prev.after),
-              changed: unionChanged(prev.changed, ev.changed),
-            }
-            if (prev.type === 'record/insert') delete merged.before
-            else merged.before = prev.before ?? ev.before
-            this._queue[existing] = merged
-            return this._wake()
-          }
+          return this._wake()
         }
       }
     }
-    if (!isKept(ev) && this._queue.length >= this._size && this._live() >= this._size) {
-      if (this._mode === 'lossless') {
+    if (this._counts(ev)) {
+      if (this._count >= this._size) {
         if (!this._paused) {
           this._paused = true
-          this._queue.push({ type: 'paused' })
-          return this._wake()
+          this._append({ type: 'paused' })
+          this._wake()
         }
         return                                                   // already paused; drop silently
       }
-      this._queue.splice(this._queue.findIndex((e) => !isKept(e)), 1)
-      this._reindexAfterShift()
+      this._paused = false
     }
-    if (ev.type?.startsWith('record/')) this._byRecord.set(ev.record, this._queue.length)
-    this._queue.push(ev)
-    if (!isKept(ev)) this._paused = false
+    this._append(ev)
     this._wake()
   }
 
-  _live() {
-    let n = 0
-    for (const e of this._queue) if (!isKept(e)) n++
-    return n
+  _append(ev) {
+    const slot = { ev, gone: false }
+    if (this._mode === 'coalesce' && ev.type?.startsWith('record/')) {
+      const prev = this._byRecord.get(ev.record)
+      if (ev.fromBackfill) this._dead.delete(ev.record)
+      else if (prev && !prev.gone && prev.ev.type === 'record/delete') this._dead.set(ev.record, prev)
+      this._byRecord.set(ev.record, slot)
+    }
+    if (this._counts(ev)) this._count++
+    this._slots.push(slot)
+    return slot
+  }
+
+  _take() {
+    while (this._head < this._slots.length) {
+      const slot = this._slots[this._head]
+      this._slots[this._head++] = undefined
+      if (slot.gone) continue
+      slot.gone = true
+      const ev = slot.ev
+      if (this._counts(ev)) this._count--
+      if (this._byRecord.get(ev.record) === slot) this._byRecord.delete(ev.record)
+      if (this._dead.get(ev.record) === slot) this._dead.delete(ev.record)
+      if (ev.type?.endsWith('/touched')) this._byName.delete(`${ev.type} ${ev.type === 'entity/touched' ? ev.entity : ev.relation}`)
+      if (this._head === this._slots.length) { this._slots = []; this._head = 0 }
+      else if (this._head > 1024 && this._head * 2 > this._slots.length) { this._slots = this._slots.slice(this._head); this._head = 0 }
+      return ev
+    }
+    return undefined
+  }
+
+  /** The newest pending event, or undefined. */
+  last() {
+    for (let i = this._slots.length - 1; i >= this._head; i--) if (!this._slots[i].gone) return this._slots[i].ev
+    return undefined
   }
 
   async next() {
-    if (this._queue.length) return this._shift()
+    const ev = this._take()
+    if (ev) return { value: ev, done: false }
     if (this._closed) return { done: true }
     return new Promise((resolve) => this._waiters.push(resolve))
   }
@@ -205,31 +186,26 @@ export class CoalesceBuffer {
     this._waiters = []
   }
 
-  _shift() {
-    const ev = this._queue.shift()
-    // Any shift decrements every following index, so rebuild the coalesce map
-    // whenever we're tracking one — not only when the shifted event was a
-    // record event (a shifted relation/poke still invalidates record indices).
-    if (this._mode === 'coalesce') this._reindexAfterShift(ev)
-    return { value: ev, done: false }
-  }
-
-  _reindexAfterShift(_ev) {
-    // Recompute the index map cheaply: walk the (now-shorter) queue.
-    // Sized for typical UI buffers (<100); not worth a doubly-linked map.
-    this._byRecord.clear()
-    for (let i = 0; i < this._queue.length; i++) {
-      const e = this._queue[i]
-      if (e?.type?.startsWith('record/')) this._byRecord.set(e.record, i)
-    }
-  }
-
   _wake() {
-    while (this._waiters.length && this._queue.length) {
-      const w = this._waiters.shift()
-      w(this._shift())
+    while (this._waiters.length) {
+      const ev = this._take()
+      if (!ev) return
+      this._waiters.shift()({ value: ev, done: false })
     }
   }
+}
+
+function mergeUpdate(prev, ev) {
+  const merged = {
+    ...ev,
+    type: prev.type,
+    after: prev.after && ev.after ? { ...prev.after, ...ev.after } : (ev.after ?? prev.after),
+    changed: unionChanged(prev.changed, ev.changed),
+    merged: true,
+  }
+  if (prev.type === 'record/insert') delete merged.before
+  else merged.before = prev.before ?? ev.before
+  return merged
 }
 
 function unionChanged(a, b) {
@@ -240,19 +216,11 @@ function unionChanged(a, b) {
   return [...set]
 }
 
-// ============================================================================
-// WatchMultiplexer — one per client. Owns the single SSE + the union set.
-// ============================================================================
-
 /** One client's stream, watches and subscription union. @private */
 export class WatchMultiplexer {
   constructor(client, { schema = true, keepAlive = false } = {}) {
     this._client = client
     this._wantSchema = schema
-    // When true, the SSE stays open even when the user-watch set is empty.
-    // Set by `createClient({ keepAlive: true })` for long-lived servers
-    // (BFFs, services) where dropping to zero watches and tearing the
-    // SSE down would lose plug session state keyed by [sub, client_id].
     this._keepAlive = keepAlive
     this._watches = new Set()
     this._sseAbort = null
@@ -261,20 +229,11 @@ export class WatchMultiplexer {
     this._flushInflight = null        // promise chain — serialize POSTs
     this._afterFlush = []
     this._lastUnion = null            // for change detection
-    // True once the SSE fetch has handshaken at least once. Before this,
-    // any /data/subscription/set POST would race the server's stream
-    // creation; the sse/open sentinel branch in _runSse does the initial
-    // flush. After this, the SDK SSE is established (or in a reconnect
-    // loop) and it's safe for register/unregister/interest-change to
-    // schedule flushes directly.
+    this._retryTimer = null
+    this._retries = 0
     this._sseEverOpened = false
     this._resolver = schema ? new SchemaResolver(client) : null
-    // Warm the resolver eagerly when schema is wanted — design call:
-    // events resolve from the first one rather than racing the first
-    // event. Failures are non-fatal; events become {unresolved: true}.
     if (this._resolver) this._resolver.ensureLoaded().catch(() => {})
-    // Eagerly open the SSE when keepAlive is on so the [sub, client_id]
-    // plug session lands BEFORE the first user watch races to use it.
     if (this._keepAlive) this._ensureSseOpen()
   }
 
@@ -284,27 +243,17 @@ export class WatchMultiplexer {
   register(watch) {
     this._watches.add(watch)
     this._ensureSseOpen()
-    // If the SSE has been opened at least once, the server already has a
-    // bound session and it's safe to POST the new union immediately.
-    // For the very first register (SSE not yet open), the flush is
-    // deferred to the sse/open sentinel branch in _runSse — that avoids
-    // racing the fetch handshake and having the subscription dropped.
+    // before the first sse/open the flush waits for that frame: posting earlier races stream creation
     if (this._sseEverOpened) this._scheduleFlush()
   }
 
   unregister(watch) {
     if (!this._watches.delete(watch)) return
     this._scheduleFlush()
-    // keepAlive holds the SSE open across empty-watch windows so the
-    // server-side plug session (keyed by [sub, client_id]) isn't
-    // torn down between user watches. Release explicitly via client.close().
     if (this._watches.size === 0 && !this._keepAlive) this._closeSse()
   }
 
-  /**
-   * Explicit teardown. Closes every live watch, releases the keepAlive
-   * hold, and tears the SSE down. Called by `client.close()`.
-   */
+  /** Close every watch, release keepAlive and close the stream; `client.close()` calls it. */
   close() {
     this._keepAlive = false
     for (const w of [...this._watches]) {
@@ -324,15 +273,14 @@ export class WatchMultiplexer {
     queueMicrotask(() => {
       this._flushScheduled = false
       const after = this._afterFlush.splice(0)
-      // Serialize: chain the next flush after any in-flight POST so the
-      // server always observes the LATEST union last. Without this, two
-      // POSTs can race and the smaller (older) union can land last.
+      // serialize posts: an older, smaller union must never land last
       const next = (this._flushInflight ?? Promise.resolve()).then(
         () => this._flush(),
         () => this._flush(),
       )
       this._flushInflight = next
-      next.catch((e) => {
+      next.then(() => { this._retries = 0 }, (e) => {
+        if (isRetryableSet(e) && this._watches.size) return this._retrySoon(e)
         const faulty = REFUSED_NAME_CODES.has(e?.code) ? [...this._watches].filter((w) => namesRefused(w.interest, e)) : []
         for (const w of faulty.length ? faulty : [...this._watches]) w._pushSentinel({
           type: 'subscription/rejected',
@@ -352,11 +300,26 @@ export class WatchMultiplexer {
     for (const w of watches) w._markSubscribed?.()
   }
 
+  /** Resends the union after a backoff; a refused set never ran, so it is safe to send again. */
+  _retrySoon(e) {
+    if (this._retryTimer) return
+    const hinted = Number.parseInt(e?._retryAfter, 10) * 1000
+    const base = Math.min(RETRY_MAX_MS, hinted > 0 ? hinted : 500 * 2 ** this._retries)
+    this._retries++
+    this._retryTimer = setTimeout(() => {
+      this._retryTimer = null
+      if (this._watches.size) this._scheduleFlush()
+    }, base / 2 + Math.random() * base)
+  }
+
   async _flush() {
     const covered = [...this._watches]
     let posted = true
     try {
       posted = await this._postUnion()
+    } catch (e) {
+      if (isRetryableSet(e)) posted = false
+      throw e
     } finally {
       if (posted !== false) this._settleSubscribed(covered)
     }
@@ -408,13 +371,6 @@ export class WatchMultiplexer {
       const items = []
       return this._postToStream(items, JSON.stringify(items))
     }
-    // Compute the union across all live Watches. Two distinct things
-    // share unfortunate naming:
-    //   - i.relationXids — relation-xid Set used LOCALLY by watchQuery
-    //     to fan-out per-record relation events (NOT on the wire — the
-    //     data track narrows by `records`/`endpoint-xids` server-side).
-    //   - i.relations — relation NAME Set ("Movie.actors") for the
-    //     new relation track on the wire.
     const bySid = new Map()
     const entities = new Set()
     const entityOps = new Set()
@@ -465,11 +421,11 @@ export class WatchMultiplexer {
   }
 
   _closeSse() {
+    clearTimeout(this._retryTimer)
+    this._retryTimer = null
+    this._retries = 0
     if (this._sseAbort) {
-      // Defer abort() to a microtask so any sync rejections from the
-      // signal's listeners (Node 25's AbortController.abort() can
-      // surface AbortError through its listener chain) don't escape
-      // our caller's stack.
+      // abort in a microtask: Node's abort() can surface AbortError synchronously through listeners
       const ac = this._sseAbort
       queueMicrotask(() => { try { ac.abort() } catch { /* ignore */ } })
     }
@@ -480,11 +436,7 @@ export class WatchMultiplexer {
     this._sseEverOpened = false
   }
 
-  /**
-   * Long-lived SSE reader. Uses the client's existing `listen()` to keep
-   * one shared reconnect/backoff implementation. On each reconnect we
-   * re-flush so server-side state matches our union.
-   */
+  /** The long-lived reader on `client.listen()`; every new stream gets the union again. */
   async _runSse(signal) {
     let firstSession = true
     let dropped = null
@@ -492,12 +444,7 @@ export class WatchMultiplexer {
     for (;;) {
       if (signal.aborted) return
       try {
-        // No pre-fetch flush — flushing here would POST /subscription/set
-        // before the SSE fetch handshake, which is exactly the race we're
-        // trying to avoid. Both first session and reconnects flush from
-        // the `sse/open` sentinel branch below.
         if (debug) console.log('[sdk-sse] OPEN', { watches: this._watches.size })
-        // Use the client's listen() which handles SSE framing + backoff.
         for await (const ev of this._client.listen({ signal })) {
           if (debug) {
             console.log('[sdk-sse] RAW', {
@@ -509,10 +456,7 @@ export class WatchMultiplexer {
               actor: ev?.actor,
             })
           }
-          // SSE handshake landed — NOW it's safe to POST the subscription
-          // union (server has created the event stream session). Mark
-          // the mux as "SSE-opened-at-least-once" so subsequent
-          // register/interest-change can flush directly without racing.
+          // the first post of a stream waits for this frame: earlier posts race stream creation
           if (ev?.type === 'sse/open') {
             if (this._streamId !== ev.stream) this._flushInflight = null
             this._streamId = ev.stream
@@ -617,29 +561,15 @@ export class WatchMultiplexer {
     }
   }
 
-  /**
-   * Translate a raw channel envelope into the user-facing event shape.
-   * Resolves attribute xids and (defensively) entity name via the schema
-   * resolver. Falls back to {unresolved: true} when the resolver is cold.
-   */
+  /** A channel envelope in the public event shape, with attribute names resolved. */
   async _shape(env) {
     const [track, op] = env.type.split('/')
-    // Coalesced cache-invalidation pokes — entity/touched and
-    // relation/touched. Server has stripped everything except the
-    // client-supplied original entity (or relation) name + ts; we
-    // pass through verbatim so the consumer's literal string round-trips.
     if (env.type === 'entity/touched') {
       return { type: env.type, entity: env.entity, ts: env.ts }
     }
     if (env.type === 'relation/touched') {
       return { type: env.type, relation: env.relation, ts: env.ts }
     }
-    // Record-shaped envelopes on the data track (record/insert | update |
-    // delete and relation/link | unlink). The server drops modeling-internal
-    // decoration (element, entity name, entity-xid, relation label,
-    // from-eid/to-eid). before/after keys are already
-    // attribute-key keyed; data tuple `[subscribed, other]` carries
-    // relation endpoints from the observer's perspective.
     const base = {
       type: env.type,
       ts: env.ts,
@@ -657,6 +587,7 @@ export class WatchMultiplexer {
       if (before) out.before = before
       if (after) out.after = after
       if (changed) out.changed = changed
+      if (env.merged) out.merged = true
       return out
     }
     if (track === 'relation') {
@@ -690,18 +621,12 @@ function shallowEq(a, b) {
   if (a === b) return true
   if (a == null || b == null) return false
   if (typeof a !== typeof b) return false
-  // Strings + numbers + booleans handled by ===; anything else: JSON compare,
-  // good enough for change detection on attribute scalars.
   try { return JSON.stringify(a) === JSON.stringify(b) } catch { return false }
 }
 
-// ============================================================================
-// Watch — public surface
-// ============================================================================
-
 /** Live subscription handle returned by `client.watch()`; each `for await` gets its own iterator. */
 export class Watch {
-  constructor(mux, interest, { backpressure = 'coalesce', bufferSize = 100, signal, backfill = false, backfillLimit = 1000 } = {}) {
+  constructor(mux, interest, { backpressure = 'coalesce', bufferSize, signal, backfill = false, backfillLimit = 1000 } = {}) {
     backpressure ??= 'coalesce'
     if (backpressure !== 'coalesce' && backpressure !== 'lossless')
       throw new TypeError(`backpressure must be 'coalesce' or 'lossless', got ${JSON.stringify(backpressure)}`)
@@ -718,7 +643,7 @@ export class Watch {
     this._signal = signal
     this._subscribed = new Promise((resolve) => { this._markSubscribed = resolve })
     if (signal) {
-      if (signal.aborted) { this._closed = true; return }
+      if (signal.aborted) { this._closed = true; this._markSubscribed(); return }
       signal.addEventListener('abort', () => this.close(), { once: true })
     }
     mux.register(this)
@@ -768,11 +693,7 @@ export class Watch {
     console.warn(`Watch.${what} is deprecated and will be removed in 0.8 — set the full interest at creation`)
   }
 
-  /**
-   * Tell the watch to drop the next event carrying this request-id.
-   * Used to suppress events caused by writes this client already
-   * applied optimistically. Auto-expires after `ttlMs` (default 30s).
-   */
+  /** Drop the next event carrying this request id (a write already applied locally); expires after `ttlMs`. */
   muteRequest(requestId, { ttlMs = 30000 } = {}) {
     if (!requestId) return
     const prior = this._mutedRequests.get(requestId)
@@ -815,7 +736,6 @@ export class Watch {
     }
   }
 
-  // ── Internal — called by multiplexer ──────────────────────────────────────
 
   _matches(envelope) {
     const i = this._interest
@@ -827,12 +747,7 @@ export class Watch {
       if (i.records?.length && i.records.includes(xid)) return _opMatch(i.ops, envelope.type)
       return false
     }
-    // Data-track relation events (relation/link | relation/unlink):
-    // Server has rotated so envelope.data = [subscribed-xid, other-xid].
-    // Per-watcher we only emit if data[0] is in this watcher's records
-    // (when both endpoints are in the identity's union the server sends
-    // two events — one per perspective — so each watcher gets the
-    // correctly-rotated copy).
+    // the server rotates relation events: data[0] is the subscribed endpoint, one copy per perspective
     if (envelope.type === 'relation/link' || envelope.type === 'relation/unlink') {
       if (i.records?.length && Array.isArray(envelope.data) && envelope.data.length >= 2) {
         if (i.records.includes(envelope.data[0])) {
@@ -868,8 +783,6 @@ export class Watch {
       this._hold({ event }); return
     }
     if (event.request && this._mutedRequests.has(event.request)) {
-      // Consumed: drop the muted record entry so a second event with
-      // the same request-id (rare) is not silently dropped.
       const t = this._mutedRequests.get(event.request)
       if (t) clearTimeout(t)
       this._mutedRequests.delete(event.request)
@@ -1044,7 +957,7 @@ function _pokeOpMatch(want, got) {
   return got.some((o) => wanted.includes(o))
 }
 
-const INTEREST_KEYS = new Set(['records', 'actingSession', 'relations', 'relationXids', 'ops', 'entities', 'entityOps'])
+const INTEREST_KEYS = new Set(['records', 'actingSession', 'relations', 'ops', 'entities', 'entityOps'])
 
 const REFUSED_NAME_CODES = new Set(['UNKNOWN_ENTITY', 'ENTITY_NOT_READABLE', 'UNKNOWN_RELATION', 'RELATION_NOT_READABLE', 'INVALID_RELATION_NAME'])
 
@@ -1083,24 +996,12 @@ function normalizeInterest(interest) {
     out.records = [...new Set(interest.records)]
   }
   if (interest?.actingSession) out.actingSession = String(interest.actingSession)
-  // relations: relation NAMES ("Movie.actors") for the relation track.
-  // Goes on the wire as {type:"relation", relations:[...]} and matches
-  // server-emitted relation/touched events.
+  // relation names go on the wire as the relation track
   if (interest?.relations) {
     if (!Array.isArray(interest.relations)) {
       throw new WatchError('interest.relations must be an array', 'INVALID_INTEREST')
     }
     out.relations = [...new Set(interest.relations.map(relationKey))]
-  }
-  // relationXids: relation XIDS used LOCALLY by the data-track matcher
-  // for relation/link / relation/unlink envelopes. NOT on the wire —
-  // those events fan out per record xid via i.records server-side, and
-  // i.relationXids gates the local match.
-  if (interest?.relationXids) {
-    if (!Array.isArray(interest.relationXids)) {
-      throw new WatchError('interest.relationXids must be an array', 'INVALID_INTEREST')
-    }
-    out.relationXids = [...new Set(interest.relationXids)]
   }
   if (interest?.ops) {
     if (!Array.isArray(interest.ops)) {
@@ -1122,20 +1023,15 @@ function normalizeInterest(interest) {
   }
   if (!out.records?.length
       && !out.relations?.length
-      && !out.relationXids?.length
       && !out.entities?.length
       && !out.actingSession) {
     throw new WatchError(
-      'watch() requires at least one of: interest.records, interest.entities, interest.relations, interest.relationXids',
+      'watch() requires at least one of: interest.records, interest.entities, interest.relations, interest.actingSession',
       'EMPTY_INTEREST'
     )
   }
   return out
 }
-
-// ============================================================================
-// SchemaWatch — separate stream of deploy events
-// ============================================================================
 
 /** Stream of `{ type: 'schema/changed' }`, one per deploy or destroy. */
 export class SchemaWatch {
@@ -1180,22 +1076,10 @@ export class SchemaWatch {
   }
 }
 
-// ============================================================================
-// Public factory — wired onto the client in index.js
-// ============================================================================
-
-/**
- * Get (or lazily create) the shared multiplexer for a client.
- * @private
- */
+/** The client's shared multiplexer, created on first use. */
 export function getMultiplexer(client) {
   if (!client.__watchMux) {
-    client.__watchMux = new WatchMultiplexer(client, {
-      schema: client._schemaEnabled !== false,
-      // Honor the client-level keepAlive flag set in createClient. Eager
-      // SSE open + no teardown on empty-watch windows.
-      keepAlive: client._keepAlive === true,
-    })
+    client.__watchMux = new WatchMultiplexer(client, { keepAlive: client._keepAlive === true })
   }
   return client.__watchMux
 }

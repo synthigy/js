@@ -1,15 +1,4 @@
-/**
- * OIDC authorization-code + PKCE — the protocol half of a browser login.
- *
- * What this owns: the PKCE pair, the authorize URL, the code exchange, and
- * reading the subject out of the id_token. What it deliberately does NOT own:
- * sessions, cookies, redirects, routing. Those are your app's, and they are
- * where a framework dependency would come from. The one piece of state the
- * protocol itself needs — the in-flight login, from /login until the callback
- * comes back — you supply as a `loginStore`.
- *
- * Zero dependencies and no Node built-ins: WebCrypto, btoa/atob, URL.
- */
+import { SynthigyError } from './errors.js'
 
 const PKCE_VERIFIER_BYTES = 32
 const STATE_BYTES = 24
@@ -29,28 +18,22 @@ function base64urlDecode(text) {
   return new TextDecoder().decode(bytes)
 }
 
-function randomToken(bytes) {
+export function randomToken(bytes) {
   return base64urlEncode(globalThis.crypto.getRandomValues(new Uint8Array(bytes)))
 }
 
 /** A fresh PKCE verifier and its S256 challenge (RFC 7636). */
 export async function pkce() {
+  if (!globalThis.crypto?.subtle) {
+    throw new SynthigyError('Login needs a secure page (HTTPS or localhost): browsers hide crypto.subtle on plain HTTP', 'INSECURE_CONTEXT')
+  }
   const codeVerifier = randomToken(PKCE_VERIFIER_BYTES)
   const digest = await globalThis.crypto.subtle.digest(
     'SHA-256', new TextEncoder().encode(codeVerifier))
   return { codeVerifier, codeChallenge: base64urlEncode(new Uint8Array(digest)) }
 }
 
-/**
- * Read a JWT's payload without verifying its signature.
- *
- * Safe here and nowhere else: this token arrived in the body of our own
- * client-authenticated POST to the token endpoint, over TLS, so its origin is
- * already established by the channel. A signature check would be guarding
- * against an attacker who can already answer as the IdP. Never use this on a
- * token that reached you any other way — verifying those stays out of the
- * SDK's scope, and `jose` is the library for it.
- */
+/** A JWT's payload, unverified: only for a token from our own TLS call to the token endpoint, never one that reached you any other way. */
 export function decodeJwtPayload(jwt) {
   const parts = String(jwt ?? '').split('.')
   if (parts.length < 2) return null
@@ -61,14 +44,7 @@ export function decodeJwtPayload(jwt) {
   }
 }
 
-/**
- * In-flight logins in a Map — SINGLE PROCESS ONLY.
- *
- * Every instance behind a load balancer gets its own Map, so a callback that
- * lands on a different instance than the one that started the login fails with
- * LOGIN_STATE_UNKNOWN. Real deployments back the store with whatever already
- * holds their sessions (Redis, Postgres, a signed cookie).
- */
+/** In-flight logins in a Map, for ONE process only: behind a load balancer use the store that holds your sessions. */
 export class MemoryLoginStore {
   constructor({ ttlMs = LOGIN_TTL_MS } = {}) {
     this._ttlMs = ttlMs
@@ -76,8 +52,6 @@ export class MemoryLoginStore {
   }
 
   put(state, login) {
-    // Swept on write rather than on a timer: a timer would keep a Node
-    // process alive and would have to be torn down by someone.
     const cutoff = Date.now() - this._ttlMs
     for (const [key, value] of this._pending) {
       if (value.createdAt <= cutoff) this._pending.delete(key)
@@ -93,7 +67,7 @@ export class MemoryLoginStore {
   }
 }
 
-export function noLoginStoreError(SynthigyError) {
+function noLoginStoreError() {
   return new SynthigyError(
     'no login store: pass createClient({ loginStore }) — an object with ' +
     'put(state, login) and take(state), backed by whatever already holds ' +
@@ -103,20 +77,15 @@ export function noLoginStoreError(SynthigyError) {
 }
 
 /** A store that refuses rather than silently keeping logins in one process. */
-export function rejectingLoginStore(SynthigyError) {
+export function rejectingLoginStore() {
   return {
-    put() { throw noLoginStoreError(SynthigyError) },
-    take() { throw noLoginStoreError(SynthigyError) },
+    put() { throw noLoginStoreError() },
+    take() { throw noLoginStoreError() },
   }
 }
 
-/**
- * The `client.login` namespace: start / complete / cancel.
- *
- * Takes the client rather than importing it, so this module never depends on
- * index.js and the two can't cycle.
- */
-export function createLoginApi(client, { SynthigyError }) {
+/** The `client.login` namespace: a confidential client's authorization-code + PKCE login. */
+export function createLoginApi(client) {
   const requireConfidential = () => {
     if (!client._clientId || !client._clientSecret) {
       throw new SynthigyError(
@@ -135,10 +104,7 @@ export function createLoginApi(client, { SynthigyError }) {
   }
 
   return {
-    /**
-     * Begin a login: returns the URL to redirect the browser to, and stashes
-     * the PKCE verifier under a fresh `state` in the login store.
-     */
+    /** The URL to send the browser to; the PKCE verifier waits in the login store under a fresh `state`. */
     async start({ redirectUri, returnTo = '/', scope = 'openid', publicEndpoint } = {}) {
       requireConfidential()
       if (!redirectUri) {
@@ -150,8 +116,7 @@ export function createLoginApi(client, { SynthigyError }) {
       const state = randomToken(STATE_BYTES)
       const nonce = randomToken(STATE_BYTES)
       const { codeVerifier, codeChallenge } = await pkce()
-      // Stored BEFORE the URL is handed out: a browser that follows the
-      // redirect faster than the store commits would come back to nothing.
+      // store before handing out the URL: a fast browser would otherwise come back to nothing
       await client._loginStore.put(state, { codeVerifier, nonce, returnTo, createdAt: Date.now() })
 
       const url = new URL(`${publicEndpoint ?? client._endpoint}/oauth/authorize`)
@@ -166,14 +131,14 @@ export function createLoginApi(client, { SynthigyError }) {
       return { url: url.toString() }
     },
 
-    /**
-     * Exchange the callback's code for tokens and the user behind them.
-     *
-     * `user.xid` comes straight out of the id_token — the engine puts it on
-     * every token it signs — so this costs no /data round-trip.
-     */
+    /** Exchange the callback's code for tokens and the user, read from the id_token with no /data round-trip. */
     async complete({ code, state, redirectUri } = {}) {
       requireConfidential()
+      if (!code) {
+        throw new SynthigyError(
+          'login.complete needs the callback code; a callback carrying error= is a cancel, use login.cancel(state)',
+          'LOGIN_EXCHANGE_FAILED')
+      }
       const pending = await takePending(state)
       if (!pending) {
         throw new SynthigyError(
@@ -221,8 +186,6 @@ export function createLoginApi(client, { SynthigyError }) {
           xid: claims.xid ?? null,
           name: claims.sub ?? null,
           sid: decodeJwtPayload(tokens.access_token)?.sid ?? claims.sid ?? null,
-          // Granted scopes live in the token response; the id_token carries
-          // them only when the IdP chose to mirror them.
           scopes: String(tokens.scope ?? claims.scope ?? '').split(' ').filter(Boolean),
         },
         tokens,
@@ -230,13 +193,7 @@ export function createLoginApi(client, { SynthigyError }) {
       }
     },
 
-    /**
-     * Discard an in-flight login and recover where the visitor was headed.
-     *
-     * Cancelling on the IdP's login page is a normal outcome (RFC 6749
-     * §4.1.2.1 sends `error` back with no code), so an unknown state is null
-     * here rather than a throw.
-     */
+    /** Drop a cancelled login and return where the visitor was headed; an unknown state is null, not an error. */
     async cancel(state) {
       const pending = await takePending(state)
       return pending ? { returnTo: pending.returnTo } : null

@@ -38,6 +38,7 @@ await files.put('/site/img/logo.png', input.files[0])
 await files.put('/reports/q3.csv', 'a,b\n1,2\n', { contentType: 'text/csv' })
 await files.put(file, nextBytes, { ifMatch: file })  // only if nobody changed it since you read it
 await files.put({ name: 'scan.pdf' }, buffer)        // a new file in no folder (put it again: another file)
+await files.put('/logs/big.ndjson', readable)        // a stream: Node streams it, a browser buffers it first
 
 // download: a Blob by default
 const text = await files.download('/notes/today.txt', { as: 'text' })

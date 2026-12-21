@@ -683,7 +683,7 @@ describe('error handling', () => {
       ['compile', 400, { error: stamp }, () => client.compile('movie\n  title\n')],
       ['compile per-op', 200, { results: [{ ok: false, error: stamp }] }, () => client.compile('movie\n  title\n')],
       ['history', 400, { error: stamp }, () => client.history.events()],
-      ['subscription set', 400, { error: stamp }, () => client._clearSubscriptions()],
+      ['subscription set', 400, { error: stamp }, () => client._setSubscriptions([])],
       ['subscription status', 400, { error: stamp }, () => client.subscriptions()],
       ['files', 400, { error: stamp }, () => client.files.info('/site/logo.png')],
       ['deploy', 200, { results: [{ ok: false, error: stamp }] }, () => client.deploy('{}')],
@@ -1395,258 +1395,101 @@ describe('write ops', () => {
 describe('subscriptions (records-only set-replace contract)', () => {
   beforeEach(() => mockFetch.mock.resetCalls())
 
-  it('subscribe accepts an array of xids and POSTs full-set body to /data/subscription/set', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-
+  const capture = () => {
+    const bodies = []
     mockFetch.mock.mockImplementation(async (url, opts) => {
       assert.equal(url, 'http://localhost/data/subscription/set')
       assert.equal(opts.method, 'POST')
       assert.equal(opts.headers['Authorization'], 'Bearer t')
-      const body = JSON.parse(opts.body)
-      assert.deepEqual(body, {
-        subscriptions: [{ type: 'data', records: ['u-abc', 'u-def'] }],
-      })
+      bodies.push(JSON.parse(opts.body))
       return mockResponse(200, { ok: true })
     })
+    return bodies
+  }
 
-    const result = await client._subscribe(['u-def', 'u-abc'])  // unsorted input
+  it('posts the full set: records and operations sorted, data items before entity, relation and model tracks', async () => {
+    const client = createClient({ endpoint: 'http://localhost', token: 't' })
+    const bodies = capture()
+    const result = await client._setSubscriptions([
+      { type: 'runtime-model' },
+      { type: 'relation', relations: ['b', 'a'] },
+      { records: ['u-def', 'u-abc'], operations: ['update', 'delete'], acting_sid: 's-1' },
+      { type: 'entity', entities: ['movie'], operations: ['insert'] },
+      { type: 'entity', entities: ['actor'] },
+    ], { stream: 'st-1' })
     assert.deepEqual(result, { ok: true })
-  })
-
-  it('subscribe accepts a descriptor object with operations', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      const body = JSON.parse(opts.body)
-      assert.deepEqual(body.subscriptions, [{
-        type: 'data', records: ['u-abc'], operations: ['link', 'update'],
-      }])
-      return mockResponse(200, { ok: true })
+    assert.deepEqual(bodies[0], {
+      stream: 'st-1',
+      subscriptions: [
+        { type: 'data', records: ['u-abc', 'u-def'], acting_sid: 's-1', operations: ['delete', 'update'] },
+        { type: 'entity', entities: ['actor', 'movie'], operations: ['insert'] },
+        { type: 'relation', relations: ['a', 'b'] },
+        { type: 'runtime-model' },
+      ],
     })
-
-    await client._subscribe({ records: ['u-abc'], operations: ['update', 'link'] })
   })
 
-  it('subscribe rejects the legacy entity-firehose string form with a clear error', async () => {
+  it('an equal descriptor is sent once; an explicit key keeps the last item under it', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    await assert.rejects(
-      () => client._subscribe('User'),
-      (err) => err instanceof SynthigyError && err.code === 'INVALID_SUBSCRIPTION'
-    )
-  })
-
-  it('subscribe rejects empty records arrays', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    await assert.rejects(
-      () => client._subscribe([]),
-      (err) => err instanceof SynthigyError && err.code === 'EMPTY_RECORDS'
-    )
-    await assert.rejects(
-      () => client._subscribe({ records: [] }),
-      (err) => err instanceof SynthigyError && err.code === 'EMPTY_RECORDS'
-    )
-  })
-
-  it('two subscribes with different records accumulate as two items', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    const bodies = []
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      bodies.push(JSON.parse(opts.body))
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribe(['u-1'])
-    await client._subscribe(['u-2'])
-
-    assert.equal(bodies.length, 2)
-    assert.deepEqual(bodies[0].subscriptions, [{ type: 'data', records: ['u-1'] }])
-    assert.deepEqual(bodies[1].subscriptions, [
-      { type: 'data', records: ['u-1'] },
-      { type: 'data', records: ['u-2'] },
-    ])
-  })
-
-  it('re-subscribing with the same descriptor is idempotent (same hash key)', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    const bodies = []
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      bodies.push(JSON.parse(opts.body))
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribe(['u-1', 'u-2'])
-    await client._subscribe(['u-2', 'u-1'])  // same records, different order
-
-    // Both POSTs land but the second is identical to the first.
-    assert.equal(bodies.length, 2)
-    assert.deepEqual(bodies[0].subscriptions, [{ type: 'data', records: ['u-1', 'u-2'] }])
-    assert.deepEqual(bodies[1].subscriptions, [{ type: 'data', records: ['u-1', 'u-2'] }])
-  })
-
-  it('explicit key replaces prior opts under the same key', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    const bodies = []
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      bodies.push(JSON.parse(opts.body))
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribe(['u-1'], { key: 'page' })
-    await client._subscribe(['u-2'], { key: 'page' })
-
-    assert.deepEqual(bodies[1].subscriptions, [{ type: 'data', records: ['u-2'] }])
-  })
-
-  it('unsubscribe by key removes that entry only', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    const bodies = []
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      bodies.push(JSON.parse(opts.body))
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribe(['u-1'], { key: 'a' })
-    await client._subscribe(['u-2'], { key: 'b' })
-    await client._unsubscribe('a')
-
-    assert.deepEqual(bodies[2].subscriptions, [{ type: 'data', records: ['u-2'] }])
-  })
-
-  it('unsubscribe by descriptor matches the hash key set at subscribe time', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    const bodies = []
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      bodies.push(JSON.parse(opts.body))
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribe(['u-1'])
-    await client._subscribe(['u-2'])
-    await client._unsubscribe(['u-1'])    // descriptor form
-
-    assert.deepEqual(bodies[2].subscriptions, [{ type: 'data', records: ['u-2'] }])
-  })
-
-  it('unsubscribe is a no-op (no HTTP call) when handle is unknown', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    let calls = 0
-    mockFetch.mock.mockImplementation(async () => {
-      calls++
-      return mockResponse(200, { ok: true })
-    })
-
-    const result = await client._unsubscribe('unknown-key')
-    assert.deepEqual(result, { ok: true })
-    assert.equal(calls, 0, 'no HTTP call when handle is unknown')
-  })
-
-  it('subscribeModel adds runtime-model by default', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      const body = JSON.parse(opts.body)
-      assert.deepEqual(body.subscriptions, [{ type: 'runtime-model' }])
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribeModel()
-  })
-
-  it('subscribeModel({raw:true}) uses deployed-model type', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      const body = JSON.parse(opts.body)
-      assert.deepEqual(body.subscriptions, [{ type: 'deployed-model' }])
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribeModel({ raw: true })
-  })
-
-  it('setSubscriptions replaces the entire local set with descriptor items', async () => {
-    const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    const bodies = []
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      bodies.push(JSON.parse(opts.body))
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribe(['old-1'])
+    const bodies = capture()
     await client._setSubscriptions([
-      { type: 'data', records: ['a-1', 'a-2'] },
-      { type: 'data', records: ['b-1'], operations: ['update'] },
-      { type: 'runtime-model' },
+      { records: ['a', 'b'] },
+      { records: ['b', 'a'] },
+      { records: ['x'], key: 'k' },
+      { records: ['y'], key: 'k' },
     ])
-
-    assert.deepEqual(bodies[1].subscriptions, [
-      { type: 'data', records: ['a-1', 'a-2'] },
-      { type: 'data', records: ['b-1'], operations: ['update'] },
-      { type: 'runtime-model' },
+    assert.deepEqual(bodies[0].subscriptions, [
+      { type: 'data', records: ['a', 'b'] },
+      { type: 'data', records: ['y'] },
     ])
   })
 
-  it('setSubscriptions validates each item with the same rules as subscribe()', async () => {
+  it('each call replaces the whole set, and an empty list clears it', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    await assert.rejects(
-      () => client._setSubscriptions([{ type: 'data' }]),
-      (err) => err instanceof SynthigyError && err.code === 'INVALID_SUBSCRIPTION'
-    )
-    await assert.rejects(
-      () => client._setSubscriptions([{ type: 'data', records: [] }]),
-      (err) => err instanceof SynthigyError && err.code === 'EMPTY_RECORDS'
-    )
+    const bodies = capture()
+    await client._setSubscriptions([{ records: ['old-1'] }])
+    await client._setSubscriptions([{ records: ['new-1'] }])
+    await client._setSubscriptions([])
+    assert.deepEqual(bodies.map((b) => b.subscriptions), [
+      [{ type: 'data', records: ['old-1'] }],
+      [{ type: 'data', records: ['new-1'] }],
+      [],
+    ])
   })
 
-  it('clearSubscriptions POSTs empty set', async () => {
+  it('refuses malformed items before anything is sent', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
-    const bodies = []
-
-    mockFetch.mock.mockImplementation(async (_url, opts) => {
-      bodies.push(JSON.parse(opts.body))
-      return mockResponse(200, { ok: true })
-    })
-
-    await client._subscribe(['u-1'])
-    await client._clearSubscriptions()
-
-    assert.deepEqual(bodies[bodies.length - 1], { subscriptions: [] })
+    const bodies = capture()
+    for (const [items, code] of [
+      [[{ type: 'data' }], 'INVALID_SUBSCRIPTION'],
+      [[{ records: 'User' }], 'INVALID_SUBSCRIPTION'],
+      [[{ records: [] }], 'EMPTY_RECORDS'],
+      [[{ records: ['u'], operations: 'update' }], 'INVALID_OPERATIONS'],
+      [[{ type: 'entity' }], 'INVALID_SUBSCRIPTION'],
+      [[{ type: 'relation' }], 'INVALID_SUBSCRIPTION'],
+      [[{ type: 'firehose' }], 'UNSUPPORTED_TYPE'],
+    ]) {
+      await assert.rejects(() => client._setSubscriptions(items), (e) => e instanceof SynthigyError && e.code === code)
+    }
+    assert.equal(bodies.length, 0)
   })
 
   it('subscriptions() GETs /data/subscription/status', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
-
     mockFetch.mock.mockImplementation(async (url, opts) => {
       assert.equal(url, 'http://localhost/data/subscription/status')
       assert.equal(opts.headers['Authorization'], 'Bearer t')
-      return mockResponse(200, {
-        subscriptions: [{ type: 'data', records: ['u-1'] }],
-      })
+      return mockResponse(200, { subscriptions: [{ type: 'data', records: ['u-1'] }] })
     })
-
-    const result = await client.subscriptions()
-    assert.deepEqual(result, {
-      subscriptions: [{ type: 'data', records: ['u-1'] }],
-    })
+    assert.deepEqual(await client.subscriptions(), { subscriptions: [{ type: 'data', records: ['u-1'] }] })
   })
 
-  it('subscribe throws SynthigyError when the server rejects the body', async () => {
+  it('a refused set throws the server error', async () => {
     const client = createClient({ endpoint: 'http://localhost', token: 't' })
-
     mockFetch.mock.mockImplementation(async () =>
-      mockResponse(400, { error: { message: 'records required', code: 'MISSING_RECORDS' } })
-    )
-
-    await assert.rejects(
-      () => client._subscribe(['u-1']),
-      (err) => err instanceof SynthigyError && err.code === 'MISSING_RECORDS'
-    )
+      mockResponse(400, { error: { message: 'records required', code: 'MISSING_RECORDS' } }))
+    await assert.rejects(() => client._setSubscriptions([{ records: ['u-1'] }]),
+      (e) => e instanceof SynthigyError && e.code === 'MISSING_RECORDS')
   })
 })
 
@@ -2465,6 +2308,51 @@ describe('listen', () => {
     assert.equal(events[2].type, 'relation/link')
     assert.deepEqual(events[2].data, ['u-1', 'm-9'])
     assert.equal(events[2]['record-xid'], undefined, 'relations carry no record-xid')
+  })
+
+  describe('heartbeat', () => {
+    const silentBody = () => ({ getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) })
+
+    async function run(pingStatus, opts) {
+      const client = createClient({ endpoint: 'http://localhost', token: 't' })
+      const ac = new AbortController()
+      const events = []
+      const pings = []
+      let opened = 0
+      mockFetch.mock.mockImplementation(async (url, o) => {
+        if (/\/data\/subscription\/ping\?stream=[0-9a-f]{32}$/.test(url)) {
+          pings.push(o.method)
+          return { ok: pingStatus === 200, status: pingStatus, headers: new Headers() }
+        }
+        if (++opened === 2) ac.abort()
+        return { ok: true, status: 200, body: silentBody() }
+      })
+      for await (const e of client.listen({ signal: ac.signal, ...opts })) events.push(e.type)
+      return { events, pings, opened }
+    }
+
+    it('a stream silent past the idle limit closes and reconnects', async () => {
+      const { events, opened } = await run(200, { pingMs: 1e6, idleMs: 30 })
+      assert.equal(opened, 2)
+      assert.deepEqual(events.slice(0, 2), ['sse/open', 'sse/close'])
+    })
+
+    it('POSTs a ping per open stream and keeps a stream that answers 200', async () => {
+      const { pings, opened } = await run(200, { pingMs: 10, idleMs: 120 })
+      assert.ok(pings.length >= 2 && pings.every((m) => m === 'POST'))
+      assert.equal(opened, 2, 'only the idle limit ended it')
+    })
+
+    it('a ping answered 404 reconnects', async () => {
+      const { opened, events } = await run(404, { pingMs: 10, idleMs: 1e6 })
+      assert.equal(opened, 2)
+      assert.equal(events[1], 'sse/close')
+    })
+
+    it('a ping answered 401 reconnects', async () => {
+      const { opened } = await run(401, { pingMs: 10, idleMs: 1e6 })
+      assert.equal(opened, 2)
+    })
   })
 
   it('sends Last-Event-ID on reconnect', async () => {

@@ -3,6 +3,59 @@
 All notable changes to `@synthigy/sdk`. Follows [semver](https://semver.org).
 Pre-1.0: breaking changes can land on minor bumps.
 
+## 0.7.1
+
+### Breaking
+- **`relationXids` is gone from the watch interest** (it now throws `INVALID_INTEREST`). It was never sent nor
+  matched, so a watch on it alone delivered nothing; watch relations by name with `relations`.
+
+### Added
+- `listen()` heartbeat: it POSTs `/data/subscription/ping` every 120 s per open stream and treats 60 s without a byte (keepalives count), or a ping answered 404/401, as a dead stream: it closes and reconnects with the usual backoff. An engine with the ping endpoint then keeps the stream open without its 15-minute forced close.
+- Record events carry `merged: true` when the engine or the client folded several updates of one record into
+  one (first `before`, last `after`). `lossless` now means nothing that reached the client is dropped.
+- A watch whose subscribe the engine turns away as busy (`SERVER_BUSY`), or cannot reach, resends it with backoff
+  (Retry-After, else 0.5 s doubling to 30 s, jittered) until it lands or the watch closes; `subscribed()` resolves
+  then. Only refusals that would fail again end the watch with `subscription/rejected`.
+- Data calls (`exec` and every verb built on it) take `{ signal }` to abort; a write already sent may still have run.
+
+### Changed
+- The source is split by job (client, errors, tokens, sse, subscriptions, files, history, ops, selection, tree,
+  filters, ids); the package entry point and every export are unchanged. The verbs (`search`, `get`, `sync`, …)
+  now build their wire ops with `op.*`, so `op`, `exec` and the verbs cannot drift apart.
+
+### Fixed
+- `listen()` backs off when a stream closes at once without an error; before, it reconnected in a tight loop.
+  An abort during the backoff now ends it at once instead of after the wait.
+- SSE frames separated by CRLF are delivered.
+- A 401 on a streamed upload is returned as `UNAUTHORIZED` instead of replaying the spent stream (a misleading
+  `NETWORK_ERROR`); resend with a fresh stream.
+- A token minted before a `clear()` no longer overwrites the newer token; a token response without
+  `access_token` is refused instead of cached.
+- Browser login: a silent renewal that lands after `removeUser()` no longer signs the user back in.
+- `login.complete` without a `code` refuses before using up the login state; a cancelled callback goes to `login.cancel`.
+- Request ids no longer use Node's `Buffer`: in a browser without a polyfilling bundler every request threw. Request
+  and stream ids now come from `crypto.getRandomValues` (works on plain-HTTP pages too); request ids are 16 hex chars.
+- Streamed uploads (`ReadableStream`, async iterable) in browsers: Firefox stored the text `[object ReadableStream]`
+  as the file, Chrome refused the request over HTTP/1.1. Browsers now buffer the stream and send it whole; Node and
+  Deno still stream.
+- Login on a plain-HTTP page throws `INSECURE_CONTEXT` (category `auth`) instead of a TypeError from `crypto.subtle`.
+- Node 20.3 or later is required (`AbortSignal.any`, used for `{ signal }` together with the client `timeout`).
+- `get()` returns `null` for a missing record (it could return `undefined`), as the types say.
+- A live query or live aggregate (`watchQuery`, `watchSqlTemplate`, generated `watchList`) whose `events` nobody
+  reads no longer keeps every change forever: it holds up to 1000 unread events, then one `paused`; `list()` and
+  `value` stay current. Reconnects (one per 15-minute stream) leave a single unread `connection/resumed`.
+  Unread `result/changed` events of a live aggregate fold into one (first `before`, latest `after`).
+- A watch created with an already-aborted `signal` resolves `subscribed()` instead of hanging.
+- A watch (`backpressure: 'coalesce'`, the default) no longer drops events when the reader falls behind: it
+  dropped the oldest past 100 unread (a reader doing 5 ms of work per event saw 101-102 of 300 updated records).
+  Record events now fold to one pending event per record, at its first position, with the newest state;
+  `entity/touched` and `relation/touched` fold to one per name. Links and unlinks stay in order, never merged;
+  past `bufferSize` of them (now 10000 by default in coalesce mode, 100 in lossless) the watch sends one `paused`
+  and drops further ones until the reader catches up. Push and pop are O(1).
+- `watchQuery.xsql` without `opts.entity` throws `WatchError` `INVALID_INTEREST` instead of a plain `Error`.
+
+- **The default `coalesce` buffer is bounded.** A consumer that stops reading now leaves at most `bufferSize` live events queued (default 100) and the oldest goes (replaced in 0.7.0 by one entry per record and a `paused` past the cap); before, only `sliding` (removed in this release) and `lossless` were bounded, so the default grew without limit. Replayed history (`fromBackfill`) and sentinels are never dropped and do not count against the size.
+
 ## 0.7.0
 
 ### Added

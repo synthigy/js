@@ -227,7 +227,7 @@ void historyContract
 async function liveContract(c: SynthigyClient) {
   const q = c.watchQuery('movie', {}, ['xid'], { entityOps: ['insert', 'update'] })
   await q.ready()
-  c.watch({ records: ['X'], entities: ['movie'], entityOps: ['insert'], relationXids: ['R'] })
+  c.watch({ records: ['X'], entities: ['movie'], entityOps: ['insert'] })
   const s = c.watchSchema()
   await s.subscribed()
   s.closed satisfies boolean

@@ -1,28 +1,10 @@
-/**
- * Browser login as a PUBLIC client: authorization code + PKCE, silent renew
- * through a hidden iframe, tokens in memory only. Full-page redirect only:
- * Synthigy's own tools sign in by popup (the Clojure SDK's `synthigy.client.login`).
- *
- * The server-side, confidential flow is `client.login` (login.js). This one
- * holds no secret: the code exchange is authenticated by the PKCE verifier.
- * Nothing touches localStorage — only the in-flight login (verifier, nonce,
- * return path) sits in sessionStorage between the redirect and the callback.
- * A reload restores the session through silent renew, which rides the
- * engine's own session cookie.
- */
-
-import { pkce, decodeJwtPayload } from './login.js'
+import { SynthigyError } from './errors.js'
+import { pkce, decodeJwtPayload, randomToken } from './login.js'
 
 const PENDING_PREFIX = 'synthigy.login:'
 // must exceed the server's 8-minute login window, or slow logins fail LOGIN_STATE_UNKNOWN
 const PENDING_TTL_MS = 10 * 60_000
 const MESSAGE_SOURCE = 'synthigy-login'
-
-function randomToken(bytes) {
-  let binary = ''
-  for (const b of globalThis.crypto.getRandomValues(new Uint8Array(bytes))) binary += String.fromCharCode(b)
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
 
 /** The authorization response `href` carries, or null. */
 export function callbackParams(href) {
@@ -34,10 +16,7 @@ export function callbackParams(href) {
   return { state, code, error, errorDescription: q.get('error_description') }
 }
 
-/**
- * Call first thing on the silent-redirect page. True when this window is a
- * renewal iframe and has handed its URL to the parent — stop there.
- */
+/** Call first on the silent-redirect page: true when this is a renewal iframe that handed its URL to the parent. */
 export function silentCallback() {
   const w = globalThis.window
   if (!w || w === w.parent || !callbackParams(globalThis.location.href)) return false
@@ -45,7 +24,8 @@ export function silentCallback() {
   return true
 }
 
-export function createBrowserLogin(config = {}, { SynthigyError }) {
+/** Browser login as a public client: PKCE, silent renew in a hidden iframe, tokens in memory only. */
+export function createBrowserLogin(config = {}) {
   const { endpoint, clientId, redirectUri } = config
   if (!endpoint || !clientId || !redirectUri) {
     throw new SynthigyError('createBrowserLogin needs endpoint, clientId and redirectUri', 'CONFIG_ERROR')
@@ -67,6 +47,7 @@ export function createBrowserLogin(config = {}, { SynthigyError }) {
   let tokens = null
   let user = null
   let renewal = null
+  let generation = 0
   let timers = []
   const listeners = new Map()
 
@@ -163,7 +144,7 @@ export function createBrowserLogin(config = {}, { SynthigyError }) {
     return JSON.parse(text)
   }
 
-  const accept = async (tokenResponse, nonce) => {
+  const accept = async (tokenResponse, nonce, gen = generation) => {
     const claims = decodeJwtPayload(tokenResponse.id_token)
     if (!claims) {
       throw new SynthigyError('token response carried no readable id_token — request the openid scope',
@@ -177,6 +158,7 @@ export function createBrowserLogin(config = {}, { SynthigyError }) {
     if (info && info.sub !== claims.sub) {
       throw new SynthigyError('userinfo sub does not match the id_token', 'USERINFO_SUB_MISMATCH')
     }
+    if (gen !== generation) throw new SynthigyError('signed out while the login was in flight', 'LOGIN_STATE_UNKNOWN')
     tokens = tokenResponse
     user = { ...claims, ...info }
     schedule(Date.now() + 1000 * (tokenResponse.expires_in ?? 300))
@@ -262,11 +244,12 @@ export function createBrowserLogin(config = {}, { SynthigyError }) {
     /** Silent renew through a hidden iframe (prompt=none); one renewal at a time. */
     renew() {
       if (renewal) return renewal
+      const gen = generation
       renewal = (async () => {
         const request = await startRequest(cfg.silentRedirectUri, 'none')
         const params = await silentFrame(request)
         if (!params.code) throw authorizationError(params)
-        return await accept(await exchange(params.code, request), request.nonce)
+        return await accept(await exchange(params.code, request), request.nonce, gen)
       })()
         .catch((e) => { emit('silentRenewError', e); throw e })
         .finally(() => { renewal = null })
@@ -275,6 +258,7 @@ export function createBrowserLogin(config = {}, { SynthigyError }) {
 
     /** Forget the tokens here without ending the server session. */
     removeUser() {
+      generation++
       clearTimers()
       tokens = null
       user = null
@@ -290,10 +274,7 @@ export function createBrowserLogin(config = {}, { SynthigyError }) {
       globalThis.location.assign(`${cfg.endpoint}/oauth/logout?${params}`)
     },
 
-    /**
-     * For `createClient({ tokenProvider })`. A 401 clears → starts a renewal,
-     * and the retried request waits for it.
-     */
+    /** For `createClient({ tokenProvider })`: a 401 starts a renewal and the retried request waits for it. */
     tokenProvider() {
       return {
         async getToken() {

@@ -1,6 +1,6 @@
 {
   "name": "@synthigy/sdk",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Zero-dependency client for Synthigy's /data endpoint",
   "author": "Robert Geršak",
   "license": "MIT",
@@ -64,7 +64,7 @@
     "typescript": "^6.0.3"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.3.0"
   },
   "publishConfig": {
     "access": "public",
